@@ -504,9 +504,9 @@ def scenarios(base, cands, grid=SCENARIOS, target=None):
     """Every candidate network in every demand scenario (plan.md 16.5). base: (Problem, routes, headways) of the real
     service, whose boardings at its timetable each scenario's asc is fitted to (calib.fit); cands: [(name, Problem,
     routes)], their frequencies set anew in each scenario, as sim.evaluate does. -> dict: scenarios, asc, base_riders,
-    riders and violation (candidate x scenario), worst_rank (1 = most riders), robust (best worst rank, then mean rank),
+    riders and violation (candidate x scenario), worst_rank (1 = best: least violation, then most riders), robust (best worst rank, then mean rank),
     tau (Kendall's tau of the candidates' riders between every two scenarios)"""
-    from scipy.stats import kendalltau, rankdata
+    from scipy.stats import kendalltau
 
     import calib
 
@@ -531,13 +531,24 @@ def scenarios(base, cands, grid=SCENARIOS, target=None):
                 riders[i, j], viol[i, j] = m["riders"], m["violation"]
         print(f"theta {theta:.3f}, wait x{wait:g}, captive x{factor:g}: asc {a:.1f}, base {base_riders[-1]:,.0f} riders",
               flush=True)
-    rank = rankdata(-riders, method="min", axis=0).astype(int)
+    # per scenario, ranked as sim.key does: less violation first, then more riders; equal designs share a rank
+    keys = [[(round(v, 6), -r) for v, r in zip(viol[:, j], riders[:, j])] for j in range(len(grid))]
+    rank = np.array([[1 + sum(other < k for other in col) for k in col] for col in keys]).T
     worst = rank.max(1)
     tau = [float(kendalltau(riders[:, i], riders[:, j]).statistic)
            for i, j in itertools.combinations(range(len(grid)), 2)] if len(cands) > 1 else []
     return {"scenarios": [list(x) for x in grid], "names": [c[0] for c in cands], "asc": ascs, "base_riders": base_riders,
             "riders": riders.tolist(), "violation": viol.tolist(), "worst_rank": worst.tolist(),
             "robust": cands[int(np.lexsort((rank.mean(1), worst))[0])][0], "tau": tau}
+
+
+def _same_budget(cands):
+    """A ranking is fair only between designs with the same resources: stop if their buses, vehicle-hours or bus-km
+    budgets differ by more than 0.1% (a recalibration moves BAS.MY's bus-km by a km)."""
+    got = [(name, (p.budget, p.budget_vh, p.budget_km)) for name, p, _ in cands]
+    if any(not math.isclose(x, y, rel_tol=1e-3) for _, b in got for x, y in zip(b, got[0][1])):
+        raise SystemExit("these designs have different budgets, compare each group on its own:\n" + "\n".join(
+            f"  {name}: {b:g} buses, {vh or 'any'} vehicle-hours, {km or 'any'} bus-km" for name, (b, vh, km) in got))
 
 
 def _candidates(args, top=20):
@@ -563,6 +574,7 @@ def _candidates(args, top=20):
         out += [(name, p, rs) for name, rs in best]
     if not out:
         raise SystemExit("robust needs saved run names or bench records with state-map runs")
+    _same_budget(out)
     return out
 
 
@@ -572,13 +584,16 @@ def robust(args):
     import exam
 
     t0, e0 = time.time(), sim.EVALS
+    default = (sim.THETA, sim.WAIT_WEIGHT, 1.0)
+    if default not in SCENARIOS:  # before any scoring: a changed default must not lose a whole run
+        raise SystemExit(f"sim's demand defaults {default} are not in SCENARIOS: add them there")
+    d = SCENARIOS.index(default)
     cands = _candidates(args)
     bp, _, brs, heads, _, _, _ = exam.load("BAS.MY today")
     t1 = time.time()
     plain = [sim.evaluate(p, rs)["riders"] for _, p, rs in cands]
     out = scenarios((bp, brs, heads), cands)
     out["seconds_matrix"] = round(time.time() - t1, 1)
-    d = SCENARIOS.index((sim.THETA, sim.WAIT_WEIGHT, 1.0))
     R, base = np.array(out["riders"]), np.array(out["base_riders"])
     out["default_gap"] = float(np.max(np.abs(R[:, d] - plain)))  # 0 unless calibration.json is older than the graph
     out["plain"] = plain
@@ -677,4 +692,16 @@ if __name__ == "__main__":
     assert abs(got["asc"][0] - 200) < 0.01 and abs(got["riders"][0][0] - sim.evaluate(q, rs)["riders"]) < 0.01, got
     assert got["riders"][0][0] != got["riders"][0][1] and (sim.THETA, sim.WAIT_WEIGHT) == was and q.asc == 200
     assert got["worst_rank"] == [1, 2] and got["robust"] == "a" and len(got["tau"]) == 1, got
+    over = dataclasses.replace(q, budget_km=1.0)  # the longer route breaks its budget: more riders must not win
+    bad = scenarios((q, rs, [30]), [("fits", q, [[0, 1]]), ("over", over, rs)], grid=((*was, 1.0),),
+                    target=sim.evaluate(q, rs, fixed=[30])["boardings"])
+    assert bad["violation"][1][0] > 0 and bad["riders"][1][0] > bad["riders"][0][0], bad
+    assert bad["worst_rank"] == [1, 2] and bad["robust"] == "fits", bad
+    _same_budget([("a", dataclasses.replace(q, budget_km=16765.0), rs), ("b", dataclasses.replace(q, budget_km=16766.0), rs)])
+    try:
+        _same_budget([("a", q, rs), ("over", over, rs)])
+    except SystemExit as err:
+        assert "different budgets" in str(err)
+    else:
+        raise AssertionError("designs with different budgets were ranked together")
     print("ok", {k: d[k] for k in ("git", "dirty", "score_version", "python", "torch", "cpu", "cores")})
