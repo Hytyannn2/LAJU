@@ -14,10 +14,16 @@ search effort, result. The commands below leave records too.
     python experiments.py sweep [--routes 12,16,20,24,32] [--buses 64,100,200] [--seconds 300]
                                                   -> today's design per route count x fleet, one exam row each
     python experiments.py compare A.json B.json   -> is B better than A: paired Wilcoxon and a 95% bootstrap interval
+    python experiments.py robust "Stage 1: E2 64 buses" ... | results/exp-A.json ...
+                                                  -> riders of saved designs (or the 20 best networks of bench records, state
+                                                     map) in 27 demand scenarios, each recalibrated to BAS.MY (T-O4)
     python experiments.py fair "Phase 5: 64 buses" ...  -> BAS.MY's timetable beside saved designs: riders, vehicle-hours,
                                                      bus-km, riders per bus-km (plan.md 6.5; E1 / E2 resources)
 """
+import contextlib
+import dataclasses
 import importlib.metadata
+import itertools
 import json
 import math
 import os
@@ -34,6 +40,9 @@ import sim
 
 HERE = Path(__file__).resolve().parent
 RESULTS = HERE.parent / "results"
+# plan.md 16.5 (T-O4): THETA x WAIT_WEIGHT x a factor on the trips of people without a vehicle
+SCENARIOS = tuple(itertools.product((0.010, 0.015, 0.030), (1.5, 2.0, 2.5), (0.5, 1.0, 1.5)))
+BRACKETS = ((100.0, 600.0), (0.0, 3000.0))  # asc: calib.fit's own first, so the default scenario fits exactly as it does
 FIELDS = ("kind", "start", "end", "seconds", "git", "dirty", "score_version", "python", "torch", "cpu", "cores", "config",
           "seeds", "evals", "result")
 
@@ -473,6 +482,123 @@ def fair(names):
     return cols
 
 
+@contextlib.contextmanager
+def _demand(theta, wait):
+    """sim's two demand constants set to a scenario's, and put back."""
+    was = sim.THETA, sim.WAIT_WEIGHT
+    sim.THETA, sim.WAIT_WEIGHT = theta, wait
+    try:
+        yield
+    finally:
+        sim.THETA, sim.WAIT_WEIGHT = was
+
+
+def _captive(p, factor, asc):
+    """p with the trips of people without a vehicle x factor (never more than all trips) and this asc."""
+    cut = lambda x, most: None if x is None else np.minimum(x * factor, most)
+    return dataclasses.replace(p, asc=asc, od_captive=cut(p.od_captive, p.od),
+                               captive_k=cut(p.captive_k, p.od if p.od_k is None else p.od_k))
+
+
+def scenarios(base, cands, grid=SCENARIOS, target=None):
+    """Every candidate network in every demand scenario (plan.md 16.5). base: (Problem, routes, headways) of the real
+    service, whose boardings at its timetable each scenario's asc is fitted to (calib.fit); cands: [(name, Problem,
+    routes)], their frequencies set anew in each scenario, as sim.evaluate does. -> dict: scenarios, asc, base_riders,
+    riders and violation (candidate x scenario), worst_rank (1 = most riders), robust (best worst rank, then mean rank),
+    tau (Kendall's tau of the candidates' riders between every two scenarios)"""
+    from scipy.stats import kendalltau, rankdata
+
+    import calib
+
+    bp, brs, heads = base
+    target = calib.TARGET if target is None else target
+    ascs, base_riders, riders, viol = [], [], np.zeros((len(cands), len(grid))), np.zeros((len(cands), len(grid)))
+    for j, (theta, wait, factor) in enumerate(grid):
+        with _demand(theta, wait):
+            q = _captive(bp, factor, bp.asc)
+            for i, (lo, hi) in enumerate(BRACKETS):
+                try:
+                    a, m = calib.fit(q, brs, heads, target, lo, hi)
+                    break
+                except ValueError as err:
+                    if i == len(BRACKETS) - 1:
+                        raise
+                    print(f"{err}; trying asc {BRACKETS[i + 1]}")
+            ascs.append(a)
+            base_riders.append(m["riders"])
+            for i, (_, p, rs) in enumerate(cands):
+                m = sim.evaluate(_captive(p, factor, a), rs)
+                riders[i, j], viol[i, j] = m["riders"], m["violation"]
+        print(f"theta {theta:.3f}, wait x{wait:g}, captive x{factor:g}: asc {a:.1f}, base {base_riders[-1]:,.0f} riders",
+              flush=True)
+    rank = rankdata(-riders, method="min", axis=0).astype(int)
+    worst = rank.max(1)
+    tau = [float(kendalltau(riders[:, i], riders[:, j]).statistic)
+           for i, j in itertools.combinations(range(len(grid)), 2)] if len(cands) > 1 else []
+    return {"scenarios": [list(x) for x in grid], "names": [c[0] for c in cands], "asc": ascs, "base_riders": base_riders,
+            "riders": riders.tolist(), "violation": viol.tolist(), "worst_rank": worst.tolist(),
+            "robust": cands[int(np.lexsort((rank.mean(1), worst))[0])][0], "tau": tau}
+
+
+def _candidates(args, top=20):
+    """[(name, Problem, routes)] to compare: saved runs by name, and from bench records (*.json) the `top` different
+    networks of the state map that sim.key puts first today."""
+    import exam
+
+    out, found = [], {}
+    for x in args:
+        if not x.endswith(".json"):
+            p, _, rs, _, _, timetable, _ = exam.load(x)
+            if timetable:
+                raise SystemExit(f"{x!r} is a fixed timetable: BAS.MY is already the base of every scenario")
+            out.append((x, p, rs))
+            continue
+        for r in json.loads(Path(x).read_text())["result"]["runs"]:
+            if r["map"] == "state":
+                found.setdefault(frozenset(tuple(min(t, t[::-1])) for t in map(list, r["routes"])),
+                                 (f"{Path(x).stem[4:19]} {r['method']} seed {r['seed']}", r["routes"]))
+    if found:
+        p = _state()[0]
+        best = sorted(found.values(), key=lambda c: sim.key(sim.evaluate(p, c[1])))[:top]
+        out += [(name, p, rs) for name, rs in best]
+    if not out:
+        raise SystemExit("robust needs saved run names or bench records with state-map runs")
+    return out
+
+
+def robust(args):
+    """plan.md T-O4: is a design's gain over BAS.MY, and its place among others, the same under other guesses of the
+    demand model? Prints one row per design and records the whole matrix. -> scenarios()'s dict"""
+    import exam
+
+    t0, e0 = time.time(), sim.EVALS
+    cands = _candidates(args)
+    bp, _, brs, heads, _, _, _ = exam.load("BAS.MY today")
+    t1 = time.time()
+    plain = [sim.evaluate(p, rs)["riders"] for _, p, rs in cands]
+    out = scenarios((bp, brs, heads), cands)
+    out["seconds_matrix"] = round(time.time() - t1, 1)
+    d = SCENARIOS.index((sim.THETA, sim.WAIT_WEIGHT, 1.0))
+    R, base = np.array(out["riders"]), np.array(out["base_riders"])
+    out["default_gap"] = float(np.max(np.abs(R[:, d] - plain)))  # 0 unless calibration.json is older than the graph
+    out["plain"] = plain
+    gain = R / base
+    print(f"\n{'design':<44}{'riders':>8}{'lowest':>8}{'highest':>8}{'x BAS.MY':>10}{'range':>13}{'worst rank':>12}")
+    for i, name in enumerate(out["names"]):
+        print(f"{name:<44}{R[i, d]:>8,.0f}{R[i].min():>8,.0f}{R[i].max():>8,.0f}{gain[i, d]:>9.2f}x"
+              f"{gain[i].min():>7.2f}-{gain[i].max():<5.2f}{out['worst_rank'][i]:>8}")
+    if out["tau"]:
+        print(f"Kendall's tau between scenarios: lowest {min(out['tau']):.2f}, median {np.median(out['tau']):.2f}")
+    print(f"best worst-case rank: {out['robust']}")
+    print(f"default scenario against plain evaluation: largest gap {out['default_gap']:.3g} riders; "
+          f"{len(cands)} designs x {len(SCENARIOS)} scenarios in {out['seconds_matrix']:.0f} s")
+    record("robust", {"args": list(args)}, out, evals=sim.EVALS - e0, start=t0)
+    return out
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["robust"]:
+    robust(sys.argv[2:])
+    sys.exit()
 if __name__ == "__main__" and sys.argv[1:2] == ["fair"]:
     fair(sys.argv[2:])
     sys.exit()
@@ -538,4 +664,17 @@ if __name__ == "__main__":
     lo, hi = interval([[1, 2, 3, 4], [10, 11, 12, 13]])
     assert lo <= iqm([1, 2, 3, 4, 10, 11, 12, 13]) <= hi and lo < hi
     assert abs(jaccard([[[0, 1, 2]], [[2, 1, 0]], [[0, 1]]]) - 2 / 3) < 1e-12  # the same links either way; half of them
+    # T-O4: the default scenario is the plain evaluation; the constants come back; a second scenario changes riders
+    line = np.full((4, 4), np.inf)
+    for i in range(3):
+        line[i, i + 1] = line[i + 1, i] = 2.0
+    od = np.ones((4, 4)) - np.eye(4)
+    q = sim.Problem(time=line, od=od * 100, xy=np.zeros((4, 2)), km=np.where(np.isfinite(line), 3.0, np.inf),
+                    headways=(30, 30, 60), drive=np.full((4, 4), 10.0), od_captive=od * 20, asc=200.0, budget=4)
+    rs, was = [[0, 1, 2, 3]], (sim.THETA, sim.WAIT_WEIGHT)
+    got = scenarios((q, rs, [30]), [("a", q, rs), ("b", q, [[0, 1]])], grid=((*was, 1.0), (0.03, 2.5, 1.5)),
+                    target=sim.evaluate(q, rs, fixed=[30])["boardings"])
+    assert abs(got["asc"][0] - 200) < 0.01 and abs(got["riders"][0][0] - sim.evaluate(q, rs)["riders"]) < 0.01, got
+    assert got["riders"][0][0] != got["riders"][0][1] and (sim.THETA, sim.WAIT_WEIGHT) == was and q.asc == 200
+    assert got["worst_rank"] == [1, 2] and got["robust"] == "a" and len(got["tau"]) == 1, got
     print("ok", {k: d[k] for k in ("git", "dirty", "score_version", "python", "torch", "cpu", "cores")})
