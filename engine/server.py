@@ -153,7 +153,7 @@ def boundary():
 def design(req: DesignRequest):
     t0, e0 = time.time(), sim.EVALS
     p, net, k, lk = _problem(req)
-    pl = routes.pool(p, lk) if req.optimizer in ("ga", "rl+ga") else None  # T-B3; None under 3 GB free
+    pl = routes.pool(p, lk) if req.optimizer == "ga" else None  # T-B3; None under 3 GB free
     try:
         if req.optimizer == "baseline":
             rs = routes.baseline(p, k, lk)
@@ -167,7 +167,7 @@ def design(req: DesignRequest):
             else:
                 import search
 
-                rs = search.design(p, k, lk, req.seconds, pool=pl)
+                rs = search.design(p, k, lk, req.seconds)
     except (ValueError, FileNotFoundError) as err:
         raise HTTPException(422, str(err))
     finally:

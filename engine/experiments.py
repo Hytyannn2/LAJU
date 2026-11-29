@@ -261,16 +261,10 @@ def _rlga(p, k, lk, seed, seconds, generations=0):
 
 
 def _stage2(p, k, lk, seed, seconds, generations=0):
-    """search.design (sample, lns, GA) with the worker pool, closed after. The stages count their own time."""
-    import routes
+    """search.design, today's product: best of 64 samples, then lns; the sampling counts in the time."""
     import search
 
-    pl = routes.pool(p, lk)
-    try:
-        return search.design(p, k, lk, seconds, seed, pool=pl), [], 0
-    finally:
-        if pl:
-            pl.terminate()
+    return search.design(p, k, lk, seconds, seed), [], 0
 
 
 def _lns(p, k, lk, seed, seconds, generations=0):
@@ -301,7 +295,7 @@ METHODS = {  # name: f(p, n_routes, locked, seed, seconds, generations) -> (rout
     "ga": _ga,          # the GA from scratch
     "rl+ga": _rlga,     # the path before T-B1
     "sample": _sample,  # the policy alone, best of everything drawn in the time
-    "stage2": _stage2,  # search.design: sample, lns, GA on the pool (T-B1 to T-B3)
+    "stage2": _stage2,  # search.design, today's product: best of 64, then lns (T-B1, T-B2)
     "lns": _lns,        # the best of 64 samples, then destroy-and-repair (T-B2)
     "ga64": _ga64,      # the GA from the best of 64 samples, on the pool
     # the same on one core: equal compute with lns (T-B2)
