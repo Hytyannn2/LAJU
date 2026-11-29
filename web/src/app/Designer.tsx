@@ -129,7 +129,7 @@ type Live = {
 
 const MapView = dynamic(() => import("./MapView"), {
   ssr: false,
-  loading: () => <div className="grid h-full place-items-center text-sm text-neutral-500">Loading map…</div>,
+  loading: () => <div className="grid h-full place-items-center text-sm text-neutral-400">Loading map…</div>,
 });
 
 const TABS = [
@@ -167,8 +167,20 @@ const OPTIMIZERS: Record<string, string> = {
   "rl+ga": "RL + GA hybrid (best)",
 };
 const NONE = new Set<number>();
-const input = "rounded border border-neutral-700 bg-transparent px-2 py-1";
-const button = "rounded border border-neutral-700 px-3 py-1.5 hover:bg-neutral-900 disabled:opacity-50";
+// Controls: border-neutral-500 is the darkest grey with 3:1 against the page (WCAG non-text contrast).
+const input = "rounded border border-neutral-500 bg-neutral-950 px-2 py-1";
+const button = "rounded border border-neutral-700 bg-neutral-900 px-3 py-1.5 hover:border-neutral-500 hover:bg-neutral-800 disabled:opacity-50";
+const card = "flex flex-col gap-3 rounded-lg border border-neutral-800 bg-neutral-900/40 p-4";
+const h2 = "text-base font-semibold text-white";
+function Stat({ label, value, note }: { label: string; value: string; note?: string }) {
+  return (
+    <div className="rounded-md bg-neutral-900 px-3 py-2">
+      <div className="text-xs text-neutral-400">{label}</div>
+      <div className="text-lg font-semibold text-white tabular-nums">{value}</div>
+      {note && <div className="text-xs text-neutral-400">{note}</div>}
+    </div>
+  );
+}
 const pct = (x: number) => `${(100 * x).toFixed(1)}%`;
 const when = (id: string) => `${id.slice(4, 8)}-${id.slice(8, 10)}-${id.slice(10, 12)} ${id.slice(13, 15)}:${id.slice(15, 17)}`;
 const dur = (s: number) =>
@@ -474,9 +486,9 @@ export default function Designer() {
 
   return (
     <main className="flex h-screen flex-col md:flex-row print:block print:h-auto">
-      <aside className="flex w-full shrink-0 flex-col gap-4 overflow-y-auto border-neutral-800 p-4 text-sm md:w-[26rem] md:border-r print:w-full print:overflow-visible">
+      <aside className="flex max-h-[50vh] w-full shrink-0 flex-col gap-5 overflow-y-auto border-neutral-800 p-5 text-sm leading-relaxed md:max-h-none md:w-[26rem] md:border-r print:max-h-none print:w-full print:overflow-visible">
         <div>
-          <h1 className="text-xl font-bold">LAJU</h1>
+          <h1 className="text-2xl font-bold tracking-tight">LAJU</h1>
           <p className="text-neutral-400">AI bus network designer · Kelantan</p>
         </div>
 
@@ -505,17 +517,21 @@ export default function Designer() {
 
         {tab === "design" && (
           <>
-            <ol className="list-inside list-decimal text-neutral-400">
-              <li>Whole state: press the green button. One network, kept and improved live.</li>
-              <li>One area: move the map there, then press the blue button.</li>
-              <li>The result opens; press Train there to keep improving it.</li>
-            </ol>
+            <section className={card}>
+              <div>
+                <h2 className={h2}>Whole state</h2>
+                <p className="text-neutral-400">One network for all of Kelantan, kept and improved live.</p>
+              </div>
+              <button className="rounded bg-emerald-700 px-3 py-2 font-semibold text-white hover:bg-emerald-800 disabled:opacity-50" disabled={!!busy || training} onClick={openStateNetwork}>
+                Kelantan network: open and keep improving
+              </button>
+            </section>
 
-            <button className="rounded bg-emerald-700 px-3 py-2 font-semibold text-white hover:bg-emerald-800 disabled:opacity-50" disabled={!!busy || training} onClick={openStateNetwork}>
-              Kelantan network: open and keep improving
-            </button>
-
-            <section className="flex flex-col gap-2 rounded border border-neutral-800 p-3">
+            <section className={card}>
+              <div>
+                <h2 className={h2}>One area</h2>
+                <p className="text-neutral-400">Move the map to the area, then design. On the result, press Train to keep improving it.</p>
+              </div>
               <Num label="Bus routes" value={form.n_routes} min={1} max={60} onChange={(v) => set({ n_routes: v })} />
               <label className="flex items-center justify-between gap-2">
                 Route designer
@@ -530,7 +546,7 @@ export default function Designer() {
               {form.optimizer !== "baseline" && <Num label="Search time (s)" value={form.seconds} min={1} max={600} onChange={(v) => set({ seconds: v })} />}
               <label className="flex flex-col gap-1">
                 <span>
-                  Buses to share: <b>{form.max_buses || 64}</b> <span className="text-neutral-500">(BAS.MY Kelantan has 64)</span>
+                  Buses to share: <b>{form.max_buses || 64}</b> <span className="text-neutral-400">(BAS.MY Kelantan has 64)</span>
                 </span>
                 <input type="range" min={16} max={400} value={form.max_buses || 64} onChange={(e) => set({ max_buses: Number(e.target.value) })} />
               </label>
@@ -542,7 +558,7 @@ export default function Designer() {
             <details>
               <summary className="cursor-pointer text-neutral-400">More settings</summary>
               <div className="mt-2 flex flex-col gap-2">
-                <p className="text-neutral-500">
+                <p className="text-neutral-400">
                   The AI places key stops where people live and travel, then intermediate stops along the routes, only on roads
                   where a bus can safely stop: never on expressways, ramps, roundabouts or bridges; small roads are left to cars.
                 </p>
@@ -561,7 +577,7 @@ export default function Designer() {
                     onChange={(v) => set({ headways: form.headways.map((h, k) => (k === c ? v : h)) })}
                   />
                 ))}
-                <p className="text-neutral-500">
+                <p className="text-neutral-400">
                   A route&apos;s length picks its bus: shuttle (minibus) under 20 km and 25 stops, local (city bus) up to 40 km and
                   65 stops, inter-town (coach) longer. Inter-town buses run express, key stops only, where another bus still stops
                   or where their riders save more time than the people near the skipped stops then walk. The AI learns which mix
@@ -577,7 +593,7 @@ export default function Designer() {
             {planner.length > 0 && (
               <section className="flex flex-col gap-2">
                 <div className="flex items-center justify-between">
-                  <h2 className="font-semibold">Your stops ({planner.length})</h2>
+                  <h2 className={h2}>Your stops ({planner.length})</h2>
                   <button
                     className={button}
                     onClick={() => {
@@ -608,7 +624,7 @@ export default function Designer() {
                       onChange={(e) => setPlanner(planner.map((x) => (x.id === s.id ? { ...x, demand: Math.max(0, Number(e.target.value) || 0) } : x)))}
                       className={`w-24 ${input}`}
                     />
-                    <button aria-label="Remove stop" className="px-1 text-neutral-500 hover:text-red-400" onClick={() => setPlanner(planner.filter((x) => x.id !== s.id))}>
+                    <button aria-label="Remove stop" className="px-1 text-neutral-400 hover:text-red-400" onClick={() => setPlanner(planner.filter((x) => x.id !== s.id))}>
                       ✕
                     </button>
                   </div>
@@ -619,8 +635,8 @@ export default function Designer() {
         )}
 
         {tab === "ai" && live && (
-          <section className="flex flex-col gap-2 rounded border border-neutral-800 p-3 print:hidden">
-            <h2 className="font-semibold">The AI designing Kelantan{school?.running ? " · live" : " · last training"}</h2>
+          <section className={`${card} print:hidden`}>
+            <h2 className={h2}>The AI designing Kelantan{school?.running ? " · live" : " · last training"}</h2>
             <p className="text-neutral-400">
               The map shows the AI&apos;s own design of the map of &quot;{shownName}&quot; ({live.now.routes.length} routes), redrawn every few
               seconds from what it has learned so far: the lines move as it learns. This is the AI alone, before any genetic
@@ -652,8 +668,8 @@ export default function Designer() {
           </p>
         )}
         {tab === "ai" && school && school.history.length > 0 && (
-          <section className="flex flex-col gap-2 rounded border border-neutral-800 p-3 print:hidden">
-            <h2 className="font-semibold">Deep RL training{school.running ? " · live" : ""}</h2>
+          <section className={`${card} print:hidden`}>
+            <h2 className={h2}>Deep RL training{school.running ? " · live" : ""}</h2>
             <p className="text-neutral-400">
               The deep-RL designer practises on {school.cities} random Kelantan map views ({(school.updates ?? 0).toLocaleString()} rounds of
               16 designs so far). Below: its cost on maps it never practises on, against the baseline (1.000 = as good as the
@@ -687,35 +703,44 @@ export default function Designer() {
 
         {tab === "result" && !design && <p className="text-neutral-400">No design yet: make one in 1. Design, or load one from Saved.</p>}
         {tab === "result" && design && m && (
-          <section className="flex flex-col gap-2 rounded border border-neutral-800 p-3">
-            <h2 className="font-semibold">{runs.find((r) => r.id === design.id)?.name || "Result"} · {when(design.id)}</h2>
+          <section className={card}>
+            <div>
+              <h2 className={h2}>{runs.find((r) => r.id === design.id)?.name || "Result"}</h2>
+              <p className="text-xs text-neutral-400">{when(design.id)}</p>
+            </div>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+              {m.riders !== undefined ? (
+                <Stat label="Riders a day" value={n0(m.riders)} note={`${n0(m.boardings ?? 0)} boardings`} />
+              ) : (
+                <Stat label="Cost per trip" value={`RM ${m.score.toFixed(2)}`} note="lower is better" />
+              )}
+              <Stat label="Average trip" value={`${m.att.toFixed(1)} min`} note={`incl. ${m.walk.toFixed(1)} walking`} />
+              <Stat label="Direct" value={pct(m.d0)} note={`${pct(m.d1)} with 1 change`} />
+              <Stat label="No bus" value={pct(m.dun)} note="within 2 changes" />
+              <Stat label="Buses" value={String(m.fleet)} note={`${m.total_km.toFixed(1)} km of routes`} />
+              <Stat label="Near a stop" value={pct(design.coverage)} note="within 500 m" />
+            </div>
+            <div className="flex flex-col gap-1 text-neutral-300">
             {m.riders !== undefined ? (
               <p>
-                <b>{Math.round(m.riders).toLocaleString()} riders a day</b> ({Math.round(m.boardings ?? 0).toLocaleString()} boardings) ·{" "}
-                <b>{Math.round(m.covered ?? 0).toLocaleString()}</b> people near a stop with a bus · {m.budget} buses to share{" "}
-                <span className="text-neutral-500">(score {m.score.toFixed(3)}: lower is better)</span>
+                {n0(m.covered ?? 0)} people near a stop with a bus · {m.budget} buses to share{" "}
+                <span className="text-neutral-400">(score {m.score.toFixed(3)}: lower is better)</span>
               </p>
             ) : (
-              <p>
-                Cost: <b>RM {m.score.toFixed(2)} per trip</b> <span className="text-neutral-500">(passenger time + bus operation + unserved trips; lower is better)</span>
-              </p>
+              <p className="text-neutral-400">Cost = passenger time + bus operation + unserved trips.</p>
             )}
             <p>
-              Average trip <b>{m.att.toFixed(1)} min</b> incl. {m.walk.toFixed(1)} min walking, waiting · direct <b>{pct(m.d0)}</b> · 1 transfer {pct(m.d1)} · 2 transfers {pct(m.d2)} · no bus within 2 changes <b>{pct(m.dun)}</b>
+              2 changes {pct(m.d2)} · {n0(design.people)} people in the area · {n0(design.trips)}{" "}
+              {m.riders !== undefined ? "trips/day between stops, all modes" : "bus trips/day"} modelled (DOSM {design.dosm_year} population)
             </p>
             <p>
-              <b>{pct(design.coverage)}</b> of {Math.round(design.people).toLocaleString()} people live within 500 m of a stop ·{" "}
-              {Math.round(design.trips).toLocaleString()} {m.riders !== undefined ? "trips/day between stops, all modes" : "bus trips/day"} modelled
-              (DOSM {design.dosm_year} population)
-            </p>
-            <p>
-              <b>{m.fleet} buses</b>{" "}
-              {`(${Object.entries(CATEGORY)
+              Fleet:{" "}
+              {Object.entries(CATEGORY)
                 .map(([k, label]) => [label, m.category.reduce((n, c, i) => n + (c === k ? m.buses[i] : 0), 0)] as const)
                 .filter(([, n]) => n > 0)
                 .map(([label, n]) => `${n} ${label.toLowerCase()}`)
-                .join(", ")})`}{" "}
-              · <b>{m.total_km.toFixed(1)} km</b> of routes · {design.stops.length} stops
+                .join(", ")}{" "}
+              · {design.stops.length} stops
             </p>
             {m.fleet_k && design.periods && (
               <p>
@@ -732,7 +757,8 @@ export default function Designer() {
                   .join(" · ")}
               </p>
             )}
-            <div className="flex flex-col gap-2 border-y border-neutral-800 py-2">
+            </div>
+            <div className="flex flex-col gap-2 border-y border-neutral-800 py-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-neutral-400">
                   {train?.history.length
@@ -789,29 +815,29 @@ export default function Designer() {
               </label>
             </div>
             {design.periods && m.periods && (
-              <p className="text-neutral-500">Bus every … min: {design.periods.map(([name, a, b]) => `${name} ${a}-${b}`).join(" / ")}.</p>
+              <p className="text-neutral-400">Bus every … min: {design.periods.map(([name, a, b]) => `${name} ${a}-${b}`).join(" / ")}.</p>
             )}
-            <p className="text-neutral-500 print:hidden">
+            <p className="text-neutral-400 print:hidden">
               Tick a route to show it on the map. Each moving yellow dot is a bus, as often as its route runs; 1 s on screen =
               1 min. &quot;Lock&quot; keeps a route as it is in the next design (dashed on the map).
               {training && !design.why && " Pause training to see why each route exists."}
             </p>
-            <ul className="flex flex-col gap-1">
+            <ul className="flex flex-col divide-y divide-neutral-800">
               {design.routes.map((r, i) => {
                 const long = !!design.max_route_min && Math.max(m.route_min[i], m.route_min_back[i]) > design.max_route_min;
                 return (
-                  <li key={i} className="flex items-center gap-2">
+                  <li key={i} className="flex items-start gap-2 py-2">
                     <input
                       type="checkbox"
                       aria-label={`Show route ${i + 1} on the map`}
                       title="Show this route on the map"
                       checked={visible(i)}
                       onChange={() => toggleRoute(i)}
-                      className="h-4 w-4 shrink-0 print:hidden"
+                      className="mt-1 h-4 w-4 shrink-0 print:hidden"
                       style={{ accentColor: COLORS[i % COLORS.length] }}
                     />
-                    <span className="h-3 w-3 shrink-0 rounded-full" style={{ background: COLORS[i % COLORS.length] }} />
-                    <span className={`flex-1 ${visible(i) ? "" : "text-neutral-500"}`}>
+                    <span className="mt-1.5 h-3 w-3 shrink-0 rounded-full" style={{ background: COLORS[i % COLORS.length] }} />
+                    <span className={`min-w-0 flex-1 ${visible(i) ? "" : "opacity-50"}`}>
                       Route {i + 1}
                       {design.why?.[i] && (
                         <>
@@ -826,13 +852,12 @@ export default function Designer() {
                           express{m.express[i].every(Boolean) ? "" : " in parts"}
                         </b>
                       )}
-                      : {r.stops.length} stops, {m.route_km[i].toFixed(1)} km,{" "}
-                      <span className={long ? "text-red-400" : undefined}>
-                        {Math.round(m.route_min[i])} min{long && ` (over ${design.max_route_min})`}
-                      </span>{" "}
-                      ·{" "}
-                      <span className="text-neutral-400">
-                        bus every {m.periods ? m.periods[i].map((h) => h ?? "–").join(" / ") : m.headway[i]} min, {m.buses[i]} buses · peak{" "}
+                      <span className="block text-xs text-neutral-400 tabular-nums">
+                        {r.stops.length} stops · {m.route_km[i].toFixed(1)} km ·{" "}
+                        <span className={long ? "text-red-400" : undefined}>
+                          {Math.round(m.route_min[i])} min{long && ` (over ${design.max_route_min})`}
+                        </span>{" "}
+                        · bus every {m.periods ? m.periods[i].map((h) => h ?? "–").join(" / ") : m.headway[i]} min, {m.buses[i]} buses · peak{" "}
                         {m.peak_hour_load[i]} pax/h
                       </span>
                       {design.why?.[i] && <span className="block text-xs text-neutral-400">{whyText(design.why[i])}</span>}
@@ -846,7 +871,7 @@ export default function Designer() {
                         else next.add(i);
                         setLocked(next);
                       }}
-                      className={`shrink-0 rounded border px-1.5 text-xs print:hidden ${locked.has(i) ? "border-amber-500 text-amber-400" : "border-neutral-700 text-neutral-400 hover:text-white"}`}
+                      className={`mt-0.5 shrink-0 rounded border px-1.5 text-xs print:hidden ${locked.has(i) ? "border-amber-500 text-amber-400" : "border-neutral-700 text-neutral-400 hover:text-white"}`}
                     >
                       {locked.has(i) ? "Locked" : "Lock"}
                     </button>
@@ -905,12 +930,12 @@ export default function Designer() {
         {tab === "saved" && (
           <section className="flex flex-col gap-2 print:hidden">
             <div className="flex items-center justify-between">
-              <h2 className="font-semibold">Saved scenarios ({runs.length})</h2>
+              <h2 className={h2}>Saved scenarios ({runs.length})</h2>
               <button className={button} onClick={refreshRuns}>
                 Refresh
               </button>
             </div>
-            <p className="text-neutral-500">Tick two to compare side by side.</p>
+            <p className="text-neutral-400">{runs.length ? "Tick two to compare side by side." : "None yet. Every design you make is saved here."}</p>
             {runs.map((r) => (
               <div key={r.id} className="flex items-center gap-2">
                 <input
