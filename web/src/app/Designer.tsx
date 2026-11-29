@@ -164,7 +164,7 @@ const OPTIMIZERS: Record<string, string> = {
   baseline: "Baseline (busiest trips first)",
   ga: "Genetic algorithm",
   rl: "Deep RL (learns this map)",
-  "rl+ga": "RL + GA hybrid (best)",
+  "rl+ga": "RL + search (best)",
 };
 const NONE = new Set<number>();
 const input = "rounded border border-neutral-700 bg-transparent px-2 py-1";
