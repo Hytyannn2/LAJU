@@ -3,7 +3,8 @@ import re
 import tempfile
 import threading
 import time
-from datetime import datetime
+from datetime import date, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -147,6 +148,42 @@ def rl_training(live: int = 0):
 @app.get("/kelantan")
 def boundary():
     return json.loads(shapely.to_geojson(kelantan.boundary().simplify(0.002)))
+
+
+@app.get("/basmy")
+def basmy():
+    """BAS.MY's 16 routes as they really run: official stops, roads traced from the GPS log (basmy_map.web)."""
+    import basmy_map
+
+    return basmy_map.web()
+
+
+@lru_cache
+def _route_codes():
+    import gps
+
+    return {k: v[0] for k, v in gps.timetable().items()}  # trip prefix "249_1" -> "D32"
+
+
+@app.get("/basmy/live")
+def basmy_live(minutes: float = 5):
+    """Each BAS.MY bus's latest position in today's GPS log (gps.py adds one every 30 s), if under `minutes` old, with
+    its route code (None: the bus sends no trip number). No buses when the logger is off."""
+    import csv
+
+    import gps
+
+    f, now = gps.OUT / f"{date.today()}.csv", datetime.now()
+    last = {}
+    if f.exists():
+        with open(f, newline="") as h:
+            for r in csv.DictReader(h):
+                last[r["bus"]] = r
+    codes = _route_codes()
+    return {"time": now.isoformat(timespec="seconds"), "buses": [
+        {"bus": b, "lat": float(r["lat"]), "lng": float(r["lng"]), "time": r["time"], "trip": r["trip"],
+         "route": codes.get("_".join(r["trip"].split("_")[:2]))}
+        for b, r in last.items() if r["time"] and (now - datetime.fromisoformat(r["time"])).total_seconds() < minutes * 60]}
 
 
 @app.post("/design")

@@ -3,8 +3,12 @@
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { useEffect, useMemo, useState } from "react";
-import { CircleMarker, LayerGroup, LayersControl, MapContainer, Pane, Polygon, Polyline, Popup, TileLayer, Tooltip, useMapEvents } from "react-leaflet";
-import type { BBox, Design, LatLng, PlannerStop } from "./Designer";
+import { CircleMarker, LayerGroup, LayersControl, MapContainer, Marker, Pane, Polygon, Polyline, Popup, TileLayer, Tooltip, useMapEvents } from "react-leaflet";
+import type { BasmyBus, BasmyRoute, BBox, Design, LatLng, PlannerStop } from "./Designer";
+
+// A live BAS.MY bus: a pulsing yellow dot (globals.css .basmy-bus), bigger than a design's simulated buses.
+// ponytail: it jumps to each new position every 30 s; glide between them if that looks too jerky.
+const liveBus = L.divIcon({ className: "basmy-bus", iconSize: [14, 14] });
 
 // Kelantan only: tiles outside this box are never requested and the map cannot leave it.
 const KELANTAN: [LatLng, LatLng] = [
@@ -128,6 +132,8 @@ export default function MapView({
   showTraffic,
   showBuses,
   visible,
+  basmy,
+  basmyLive,
   focus,
   onView,
 }: {
@@ -138,6 +144,8 @@ export default function MapView({
   showTraffic: boolean;
   showBuses: boolean;
   visible: (i: number) => boolean; // route filter: only these routes, their stops and buses are drawn
+  basmy: BasmyRoute[]; // drawn under any design
+  basmyLive: BasmyBus[];
   focus: BBox | null;
   onView: (b: BBox) => void;
 }) {
@@ -176,6 +184,27 @@ export default function MapView({
       </LayersControl>
       <OutsideKelantan />
       <Events onView={onView} focus={focus} />
+      {/* BAS.MY first, so a design's routes draw over it. Dashed: no bus logged on it yet, its stops joined straight. */}
+      {basmy.flatMap((r) =>
+        r.ways.map((w) => (
+          <Polyline
+            key={`basmy-${r.code}-${w.direction}`}
+            positions={w.road ?? w.shape}
+            pathOptions={{ color: r.color, weight: 3, opacity: 0.8, dashArray: w.road ? undefined : "4 6" }}
+          >
+            <Tooltip sticky>
+              BAS.MY <b>{r.code}</b> {r.name} ({w.direction === "1" ? "back" : "out"})
+            </Tooltip>
+          </Polyline>
+        )),
+      )}
+      {basmyLive.map((b) => (
+        <Marker key={`live-${b.bus}`} position={[b.lat, b.lng]} icon={liveBus}>
+          <Tooltip>
+            BAS.MY {b.route ?? "(no trip number)"} · bus {b.bus} · {b.time.slice(11, 16)}
+          </Tooltip>
+        </Marker>
+      ))}
       {showTraffic &&
         design?.sumo?.congestion.map((e, i) => (
           <Polyline key={`c${i}`} positions={e.path} interactive={false} pathOptions={{ color: congestionColor(e.c), weight: 3, opacity: 0.8 }} />

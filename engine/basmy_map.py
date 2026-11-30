@@ -4,6 +4,8 @@ shapes join the stops in a straight line, and direction 0 has no shape), traced 
 gps.py); its stops in order per direction, its trips and first / last bus.
 
     python basmy_map.py   -> ../basmy_routes.html (open it in a browser; needs internet for the map tiles)
+
+The website draws the same (server /basmy, web()), cached in cache/basmy_routes.json: delete it to retrace from newer logs.
 """
 import csv
 import io
@@ -16,6 +18,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 OUT = HERE.parent / "basmy_routes.html"
 GPS = HERE / "cache" / "gps"
+WEB = HERE / "cache" / "basmy_routes.json"  # web(): routes() + drive(), what the website draws
+TRACE_ROADS = HERE / "cache" / "trace_roads.npz"  # _roads(): every road a bus can be traced on
+# BAS.MY's buses drive into housing estates and terminals on roads kelantan.ROADS leaves out (too narrow for LAJU's
+# designs): without them a trace cut straight across houses (D61 into its estate, 2026-11-30). Tracing only.
+SMALL_ROADS = ("residential", "unclassified", "service", "living_street", "road")
+COLORS = ("#e6194b", "#3cb44b", "#ffe119", "#4363d8", "#f58231", "#911eb4", "#46f0f0", "#f032e6", "#bcf60c", "#fabebe",
+          "#008080", "#e6beff", "#9a6324", "#fffac8", "#800000", "#aaffc3")  # one per route, as the PAGE's COL
 REACH_M = 300  # a GPS dot this near passes a stop (30 s at 60 km/h is 500 m between dots)
 JITTER_M = 30  # dots closer than this to the last one: the bus standing
 SNAP_M = 60  # a GPS dot may belong to any road this near
@@ -114,6 +123,28 @@ def _trace(xy, K, P, near):
     return _unspike(line), raw
 
 
+def _roads():
+    """Roads to trace GPS on: kelantan.ROADS plus SMALL_ROADS, both ways, cached in TRACE_ROADS (OSM read: minutes).
+    -> (node metres (n, 2), km between neighbours (n, n) sparse)"""
+    import numpy as np
+    from scipy.sparse import csr_matrix
+
+    import kelantan
+
+    if not TRACE_ROADS.exists():
+        g = kelantan._osm("lines", "highway IN (%s)" % ",".join(f"'{k}'" for k in (*kelantan.ROADS, *SMALL_ROADS)))
+        xy = [np.asarray(line.coords)[:, :2] for line in g.geometry]
+        key, node = np.unique(np.vstack(xy).round(7), axis=0, return_inverse=True)  # shared node = same coordinates
+        node, way = node.ravel(), np.repeat(np.arange(len(xy)), [len(c) for c in xy])
+        a = np.flatnonzero((way[:-1] == way[1:]) & (node[:-1] != node[1:]))
+        u, v = np.unique(np.sort(np.column_stack([node[a], node[a + 1]]), 1), axis=0).T
+        P = kelantan._m(key[:, 1], key[:, 0])
+        np.savez_compressed(TRACE_ROADS, P=P, u=u, v=v, km=np.hypot(*(P[v] - P[u]).T) / 1000)
+    d = np.load(TRACE_ROADS)
+    K = csr_matrix((d["km"], (d["u"], d["v"])), shape=(len(d["P"]),) * 2)
+    return d["P"], K.maximum(K.T)
+
+
 def drive(data):
     """Adds to each way of routes() "road" (lat, lng along the roads) and "seen" (which bus, when, how much): of all its
     logged trips (cache/gps), the one passing both its end stops and most of the others, cut from where it is nearest its first stop to where it
@@ -124,8 +155,8 @@ def drive(data):
 
     import kelantan
 
-    R = kelantan.roads()
-    near, K = cKDTree(R["P"]), R["K"].maximum(R["K"].T)
+    P, K = _roads()
+    near = cKDTree(P)
     logged = defaultdict(lambda: defaultdict(list))
     for f in sorted(GPS.glob("*.csv")):
         with open(f, newline="") as h:
@@ -146,13 +177,25 @@ def drive(data):
             mid = len(xy) // 2
             a = np.hypot(*(xy[:mid] - stops[0]).T)
             i, j = mid - 1 - int(a[::-1].argmin()), mid + int(np.hypot(*(xy[mid:] - stops[-1]).T).argmin())
-            line, raw = _trace(xy[i:j + 1], K, R["P"], near)
+            line, raw = _trace(xy[i:j + 1], K, P, near)
             drawn = shapely.LineString(line)
             lng, lat = (np.array(line) / kelantan._m(1, 1)).T
             way["road"] = np.round(shapely.get_coordinates(shapely.LineString(np.column_stack([lat, lng])).simplify(2e-5)), 5).tolist()
             way["seen"] = {"day": best[3][0], "bus": best[3][1], "from": rows[i]["time"][11:16], "to": rows[j]["time"][11:16],
                            "cover": round(best[1] * 100), "dots": j + 1 - i, "raw": raw, "km": round(drawn.length / 1000, 1),
                            "follow": round(float(np.percentile(shapely.distance(shapely.points(xy[i:j + 1]), drawn), 95)))}
+
+
+def web():
+    """routes() with drive()'s roads and a colour each, for the website (server /basmy). Tracing reads every GPS log
+    (minutes), so it is done once and kept in WEB; delete that file to retrace."""
+    if not WEB.exists():
+        data = routes()
+        drive(data)
+        for r, c in zip(data, COLORS):
+            r["color"] = c
+        WEB.write_text(json.dumps(data))
+    return json.loads(WEB.read_text())
 
 
 PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">

@@ -150,11 +150,17 @@ COVER_WEIGHT = 0.0   # score v4 (planner, 2026-11-08): only riders count; covera
 REST_KINDS = ("bus_station", "rail", "mall", "hospital", "university", "college", "stadium")  # places with room to wait
 HUB_KINDS = ("bus_station", "rail")  # changes there are timed (sim.TIMED_MIN); bus stations are also where buses sleep
 REST_M = 300         # a stop this near a rest place is at it (the exam; a station's stop is a hub)
+# Mapped in OSM as bus stations but none on Street View (owner, 2026-11-30): places() drops them. (lat, lng)
+NOT_STATIONS = ((5.83604, 102.40808),   # "stasyen kerata sewa", Pasir Puteh: a narrow lane
+                (6.13225, 102.23820),   # "Bus #10 to PCB beach": a roadside shelter at Pasar Tengku Anis
+                (6.11878, 102.19757),   # Wakaf Bharu: a roadside shelter by a school
+                (5.76556, 102.22069),   # Machang: a taxi waiting area
+                (5.76417, 102.21507))   # "Terminal Bas Ekspres Machang (Lama)": shops and parking (less certain)
 MIN_ROUTE_MIN = 15   # minutes one way a route should take at least (sim.SHORT): the GA and the AI made 2-8 min stubs for
                      # coverage (2026-11-07); BAS.MY's shortest runs 24
 REST_RUN = 10        # minutes there and back a route end may lie from a rest place (5 min each way): GA 5 min on 64 buses
                      # with REST_M instead (2026-10-29): riders 2,907 vs 5,696, people near a stop 21% vs 25%
-BIG_PARK_M2 = 2500   # a car park this big (~100 cars) has room for a bus to wait; roundabouts let it turn
+BIG_PARK_M2 = 2500   # a car park this big (~100 cars) has room for a bus to wait
 TOWN_PER_KM2 = 1000  # a home in a population hexagon this dense is "town"
 STOP_M = (400, 800)  # town, rural: how near a stop counts as covered (planner, 2026-10-28)
 MIN_COVER = 0.25    # share of the people in view who should live within STOP_M of a stop with a bus (sim.COVER_SHORT):
@@ -356,7 +362,8 @@ def places():
         for x, s in zip(rows, size):
             x["m2"] = round(float(s)) if np.isfinite(s) else 0
         f.write_text(json.dumps(rows))
-    rows = json.loads(f.read_text())
+    rows = [x for x in json.loads(f.read_text()) if not (x["kind"] == "bus_station" and any(
+        abs(x["lat"] - a) < 1e-4 and abs(x["lng"] - b) < 1e-4 for a, b in NOT_STATIONS))]  # within ~11 m
     R = roads()
     for name, (lat, lng, _) in GATEWAYS.items():
         v = cKDTree(R["P"]).query(_m([lat], [lng]))[1][0]
@@ -389,15 +396,13 @@ def places():
 @lru_cache
 def rests():
     """Where a route may end (metres (m, 2)): places with room for a bus to turn, wait and its driver rest: bus and rail
-    stations, malls, hospitals, universities, colleges, stadiums (REST_KINDS), roundabouts on bus roads and car parks of
-    BIG_PARK_M2 or more (both from OSM, cached in rests.json)."""
-    f = CACHE / "rests.json"
+    stations, malls, hospitals, universities, colleges, stadiums (REST_KINDS) and car parks of BIG_PARK_M2 or more (from
+    OSM, cached in parks.json). Not roundabouts: a bus can turn there but not wait (owner, 2026-11-30)."""
+    f = CACHE / "parks.json"
     if not f.exists():
-        ring = _osm("lines", "highway IN (%s) AND (other_tags LIKE '%%\"junction\"=>\"roundabout\"%%' OR other_tags LIKE "
-                             "'%%\"junction\"=>\"circular\"%%')" % ",".join(f"'{k}'" for k in ROADS)).geometry.centroid
         park = _osm("multipolygons", "amenity = 'parking'").geometry
         m2 = shapely.area(shapely.transform(park.to_numpy(), lambda c: _m(c[:, 1], c[:, 0])))
-        pts = list(ring) + list(park[m2 >= BIG_PARK_M2].representative_point())
+        pts = park[m2 >= BIG_PARK_M2].representative_point()
         f.write_text(json.dumps([[p.y, p.x] for p in pts if boundary().contains(p)]))
     pl = [(x["lat"], x["lng"]) for x in places() if x["kind"] in REST_KINDS] + json.loads(f.read_text())
     return _m(*np.array(pl).T)
@@ -1045,6 +1050,8 @@ if __name__ == "__main__":
     size = {x["name"]: x["trips"] for x in places() if x["kind"] == "mall"}
     assert size["AEON Mall Kota Bharu"] > 5 * size["Bazar Tuan Padang"], "malls differ by their footprint"
     kinds = Counter(x["kind"] for x in places())
+    raw = Counter(x["kind"] for x in json.loads((CACHE / "places.json").read_text()))
+    assert raw["bus_station"] - kinds["bus_station"] == len(NOT_STATIONS), (raw["bus_station"], kinds["bus_station"])
     assert kinds["rail"] >= 20 and kinds["airport"] >= 1 and kinds["gateway"] == len(GATEWAYS), kinds
     ecrl = [x["trips"] for x in places() if x["name"] in ECRL]
     assert ecrl == ([float(t) for *_, t in ECRL.values()] if ECRL_ON else []), "the ECRL stations unless LAJU_ECRL=0"

@@ -15,6 +15,27 @@ body {
   background: #0e0e0e;
 }
 
+/* A live BAS.MY bus (MapView liveBus): yellow dot, a ring pulsing out of it. */
+.basmy-bus {
+  background: #facc15;
+  border: 2px solid #000;
+  border-radius: 50%;
+}
+.basmy-bus::after {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border: 2px solid #facc15;
+  border-radius: 50%;
+  animation: basmy-pulse 1.6s ease-out infinite;
+}
+@keyframes basmy-pulse {
+  to {
+    transform: scale(2.6);
+    opacity: 0;
+  }
+}
+
 /* Dark map: OSM tiles inverted, hue turned back so road colours (expressway, main, minor) still read. */
 .dark-tiles {
   filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%);

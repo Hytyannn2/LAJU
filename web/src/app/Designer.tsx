@@ -6,6 +6,10 @@ import { useEffect, useState } from "react";
 export type LatLng = [number, number];
 export type BBox = [number, number, number, number]; // south, west, north, east
 export type PlannerStop = { id: string; lat: number; lng: number; name: string; demand: number };
+// BAS.MY as it runs today (engine /basmy): official stops, each way's road traced from a real bus's GPS ("road"; else
+// "shape", the official stops joined straight). Its buses now (engine /basmy/live), from the GPS logger.
+export type BasmyRoute = { code: string; name: string; color: string; ways: { direction: string; road?: LatLng[]; shape: LatLng[] }[] };
+export type BasmyBus = { bus: string; lat: number; lng: number; time: string; trip: string; route: string | null };
 type Stop = { id: string; lat: number; lng: number; name: string; road: string; key: boolean; routes: number[] };
 type Metrics = {
   score: number;
@@ -300,11 +304,25 @@ export default function Designer() {
   const [desktop, setDesktop] = useState("");
   const [shown, setShown] = useState<{ id: string; routes: Set<number> } | null>(null); // route filter; another design = all
 
+  const [basmy, setBasmy] = useState<BasmyRoute[]>([]);
+  const [basmyLive, setBasmyLive] = useState<BasmyBus[] | null>(null); // null: not asked yet
+  const [showBasmy, setShowBasmy] = useState(true); // on the map under every design, whatever is loaded
+
   const set = (patch: Partial<Form>) => setForm({ ...form, ...patch });
   const refreshRuns = () => call<Run[]>("/engine/runs").then(setRuns).catch(() => {});
   useEffect(() => {
     refreshRuns();
+    call<BasmyRoute[]>("/engine/basmy").then(setBasmy).catch(() => {});
   }, []);
+
+  // BAS.MY's buses where the GPS logger last saw them: every 30 s, as often as the feed updates.
+  useEffect(() => {
+    if (!showBasmy) return;
+    const tick = () => call<{ buses: BasmyBus[] }>("/engine/basmy/live").then((d) => setBasmyLive(d.buses)).catch(() => setBasmyLive([]));
+    tick();
+    const id = window.setInterval(tick, 30000);
+    return () => clearInterval(id);
+  }, [showBasmy]);
 
   // The deep-RL designer's own training (python rl.py <minutes>), live: every 5 s while it trains, else every minute.
   // Each improvement while the page is open pops up, and on the desktop too once the planner allowed it.
@@ -935,6 +953,26 @@ export default function Designer() {
                 Refresh
               </button>
             </div>
+            {/* Pinned: BAS.MY today, always first, never a saved run (it cannot be overwritten or lost). */}
+            <div className="rounded border border-yellow-500/60 bg-yellow-500/5 p-2">
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={showBasmy} onChange={(e) => setShowBasmy(e.target.checked)} />
+                <span className="flex-1 font-semibold">📌 BAS.MY today: real routes and buses</span>
+              </label>
+              <p className="mt-1 text-neutral-400">
+                {basmy.length} routes. Lines: the road a real bus drove (GPS log), stops from the official timetable. Yellow
+                dots: buses now ({basmyLive == null ? "…" : basmyLive.length ? `${basmyLive.length} seen in the last 5 min` : "none in the last 5 min: is the GPS logger running?"}).
+              </p>
+              <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1">
+                {basmy.map((r) => (
+                  <span key={r.code} title={r.name} className="flex items-center gap-1">
+                    <span className="inline-block h-2.5 w-2.5 rounded-full" style={{ background: r.color }} />
+                    {r.code}
+                    <span className="text-neutral-500">{basmyLive?.filter((b) => b.route === r.code).length || ""}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
             <p className="text-neutral-400">{runs.length ? "Tick two to compare side by side." : "None yet. Every design you make is saved here."}</p>
             {runs.map((r) => (
               <div key={r.id} className="flex items-center gap-2">
@@ -1021,6 +1059,8 @@ export default function Designer() {
           showTraffic={showTraffic}
           showBuses={showBuses}
           visible={onMap ? () => true : visible}
+          basmy={showBasmy ? basmy : []}
+          basmyLive={showBasmy ? (basmyLive ?? []) : []}
           focus={focus}
           onView={setView}
         />
