@@ -147,7 +147,8 @@ COVER_WEIGHT = 0.0   # score v4 (planner, 2026-11-08): only riders count; covera
 # Route ends and hubs (brain v2 Phase 3, 2026-10-29). A route ends only where a bus can turn, wait and its driver rest
 # (planner, 2026-10-28): its bus drives on empty to the nearest rest place, waits there and comes back, every round trip;
 # a route end farther than REST_RUN from one costs sim.REST_END.
-REST_KINDS = ("bus_station", "rail", "mall", "hospital", "university", "college", "stadium")  # places with room to wait
+# No college, hospital or university is a rest place (owner, 2026-12-04); the one exception, UiTM Kota Bharu, is in NEW_RESTS
+REST_KINDS = ("bus_station", "rail", "mall", "stadium")  # places with room to wait
 HUB_KINDS = ("bus_station", "rail")  # changes there are timed (sim.TIMED_MIN); bus stations are also where buses sleep
 REST_M = 300         # a stop this near a rest place is at it (the exam; a station's stop is a hub)
 # Mapped in OSM as bus stations but none on Street View (owner, 2026-11-30): places() drops them. (lat, lng)
@@ -156,6 +157,54 @@ NOT_STATIONS = ((5.83604, 102.40808),   # "stasyen kerata sewa", Pasir Puteh: a 
                 (6.11878, 102.19757),   # Wakaf Bharu: a roadside shelter by a school
                 (5.76556, 102.22069),   # Machang: a taxi waiting area
                 (5.76417, 102.21507))   # "Terminal Bas Ekspres Machang (Lama)": shops and parking (less certain)
+# Not rest places: no room for a bus to wait, or not for one to use (owner's hand check, 2026-12-02; row numbers of
+# results/rest-places-check.csv). rests() drops them; places() keeps them, so demand does not change. (lat, lng)
+NOT_RESTS = (
+    # car parks
+    (6.12798, 102.23485),  # 149 multi-storey
+    (6.09971, 102.28019), (6.09846, 102.28304), (6.09739, 102.28222),  # 150, 191, 192 USM and its hospital
+    (5.75753, 102.27509), (5.75813, 102.27656),  # 152, 153 deep inside UiTM
+    (6.11444, 102.23086),  # 154 Lotus KB
+    (6.11219, 102.23901), (6.11046, 102.24014),  # 156, 185 state offices
+    (6.12220, 102.24632),  # 157 Wisma
+    (5.83785, 101.90633),  # 164 in front of a supermarket
+    (6.04652, 102.14170),  # 165 inside SK Sultan Ibrahim 1
+    (6.17066, 102.29112),  # 167 airport
+    (6.19289, 102.16773),  # 170 small, Tumpat
+    (6.13168, 102.24047),  # 172 Maahad Muhammadi
+    (6.01784, 101.97400),  # 178 night market, Rantau Panjang
+    (5.80875, 102.15756), (6.12401, 102.24506), (6.00691, 102.35913),  # 179, 184, 196 hospitals' car parks
+    (6.10974, 102.23145), (6.07170, 102.23901),  # 187, 193 AEON, Mydin Tunjong
+    (6.10501, 102.26148),  # 189 OUM
+    (5.75794, 102.27361), (5.74525, 101.86305), (5.99728, 102.40256),  # 151, 195, 197 inside UiTM and UMK campuses (2026-12-04)
+    # stadiums and sports centres
+    (5.84920, 102.00627),  # 198 a small court, Felda Kemahang
+    (6.13528, 102.24760), (6.13471, 102.24968), (6.13398, 102.24993),  # 199, 204, 212 Wakaf Mek Zainab schools, MSSK
+    (6.11721, 102.20032),  # 200 N10, Wakaf Bharu: narrow road, looks abandoned
+    (6.20586, 102.25387),  # 201 a bus cannot get through
+    (6.15680, 102.29554),  # 202 inside MRSM Pengkalan Chepa
+    (6.11039, 102.24334),  # 203 Dewan Badminton: narrow gate (NEW_RESTS has the lot in front)
+    (6.00225, 102.29677),  # 206 Haslina Badminton: narrow lane (2015 image)
+    (6.11975, 102.21815),  # 209 New Fort Gym: shop street
+    (6.03150, 102.16638),  # 210 Nick Futsal
+    (6.07573, 102.24338),  # 211 Orbit De Futsal: gone
+    (5.83891, 102.37713),  # 213 Sinar Juara: roadside shops
+    # 2026-12-03: second pass over the sheet (colleges, hospitals, malls, rail). The colleges, hospitals and universities
+    # once listed here (rows 43, 62-69, 218, 221) need no entry since 2026-12-04: those kinds are not in REST_KINDS.
+    # malls: rows 71, 72, 73, 74, 75, 77
+    (6.13072, 102.23433), (6.13009, 102.23782), (6.13261, 102.23815), (6.12324, 102.23956),
+    (6.12550, 102.23830), (4.89241, 101.97593),
+    # rail: no room to wait: rows 81, 82, 83, 84, 85, 86, 87, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 103, 104, 105, 107, 108, 109, 111, 112, 113, 114, 115, 116, 117, 119, 120
+    (5.15163, 102.04385), (5.14347, 102.04566), (5.37222, 102.08510), (5.89112, 102.15729),
+    (6.09450, 102.17445), (5.99636, 102.14195), (4.83599, 102.00109), (5.17377, 102.00998),
+    (6.06457, 102.15383), (5.32968, 102.12149), (5.33025, 102.20340), (6.16293, 102.20777),
+    (5.02478, 102.03909), (5.30011, 102.02000), (5.39033, 102.06428), (5.52989, 102.20296),
+    (4.78819, 102.01251), (5.39128, 102.23201), (5.47146, 102.22267), (4.96197, 102.01020),
+    (6.02156, 101.97650), (5.23068, 102.01027), (5.26824, 102.00952), (5.91779, 102.15620),
+    (4.98706, 102.01557), (5.58933, 102.17955), (5.03382, 102.05041), (5.21338, 102.01248),
+    (5.80596, 102.14668), (5.70264, 102.15186), (6.19903, 102.16742), (5.30779, 102.15676))
+NEW_RESTS = ((6.10993, 102.24395),  # the gravel lot in front of Dewan Badminton PBNK (owner, 2026-12-02), not in OSM
+             (6.11534, 102.23085))  # UiTM Kota Bharu (sheet row 224: big car park outside; owner, 2026-12-04)
 MIN_ROUTE_MIN = 15   # minutes one way a route should take at least (sim.SHORT): the GA and the AI made 2-8 min stubs for
                      # coverage (2026-11-07); BAS.MY's shortest runs 24
 REST_RUN = 10        # minutes there and back a route end may lie from a rest place (5 min each way): GA 5 min on 64 buses
@@ -396,8 +445,9 @@ def places():
 @lru_cache
 def rests():
     """Where a route may end (metres (m, 2)): places with room for a bus to turn, wait and its driver rest: bus and rail
-    stations, malls, hospitals, universities, colleges, stadiums (REST_KINDS) and car parks of BIG_PARK_M2 or more (from
-    OSM, cached in parks.json). Not roundabouts: a bus can turn there but not wait (owner, 2026-11-30)."""
+    stations, malls, stadiums (REST_KINDS) and car parks of BIG_PARK_M2 or more (from OSM, cached in parks.json), less
+    NOT_RESTS, plus NEW_RESTS. No college, hospital or university except UiTM Kota Bharu (owner, 2026-12-04). Not
+    roundabouts: a bus can turn there but not wait (owner, 2026-11-30)."""
     f = CACHE / "parks.json"
     if not f.exists():
         park = _osm("multipolygons", "amenity = 'parking'").geometry
@@ -405,7 +455,8 @@ def rests():
         pts = park[m2 >= BIG_PARK_M2].representative_point()
         f.write_text(json.dumps([[p.y, p.x] for p in pts if boundary().contains(p)]))
     pl = [(x["lat"], x["lng"]) for x in places() if x["kind"] in REST_KINDS] + json.loads(f.read_text())
-    return _m(*np.array(pl).T)
+    pl = [(a, b) for a, b in pl if not any(abs(a - c) < 1e-4 and abs(b - d) < 1e-4 for c, d in NOT_RESTS)]  # within ~11 m
+    return _m(*np.array(pl + list(NEW_RESTS)).T)
 
 
 @lru_cache
@@ -1052,6 +1103,9 @@ if __name__ == "__main__":
     kinds = Counter(x["kind"] for x in places())
     raw = Counter(x["kind"] for x in json.loads((CACHE / "places.json").read_text()))
     assert raw["bus_station"] - kinds["bus_station"] == len(NOT_STATIONS), (raw["bus_station"], kinds["bus_station"])
+    n = len(rests())  # writes parks.json on a fresh cache
+    osm = sum(kinds[k] for k in REST_KINDS) + len(json.loads((CACHE / "parks.json").read_text()))
+    assert n == osm - len(NOT_RESTS) + len(NEW_RESTS), (n, osm)  # each entry drops exactly one
     assert kinds["rail"] >= 20 and kinds["airport"] >= 1 and kinds["gateway"] == len(GATEWAYS), kinds
     ecrl = [x["trips"] for x in places() if x["name"] in ECRL]
     assert ecrl == ([float(t) for *_, t in ECRL.values()] if ECRL_ON else []), "the ECRL stations unless LAJU_ECRL=0"
