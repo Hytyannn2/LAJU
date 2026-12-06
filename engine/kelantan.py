@@ -122,7 +122,8 @@ ECRL = {  # East Coast Rail Link stations: (lat, lng, trips a day) of the sites 
     # skips them), placed by the owner 2026-11-27. Trips: MRL's 2027 target, 1.4 million passengers = ~3,800 a day on the
     # whole line, 7,600 station visits a day over its 20 stations; the Kota Bharu terminus takes a quarter, Pasir Puteh
     # a twentieth: assumptions. Routes are not made to serve them: the riders they pull decide (sim.evaluate).
-    "ECRL Kota Bharu": (6.05143, 102.23253, 1900), "ECRL Pasir Puteh": (5.80648, 102.36769, 400)}
+    # Sites corrected by the owner 2026-12-07 (were 6.05143, 102.23253 and 5.80648, 102.36769).
+    "ECRL Kota Bharu": (6.05187, 102.23205, 1900), "ECRL Pasir Puteh": (5.80829, 102.36289, 400)}
 ECRL_ON = os.environ.get("LAJU_ECRL", "1") != "0"  # on since 2026-11-27 (owner); LAJU_ECRL=0: the map without them
 ZONES = 2000         # demand zones: weighted k-means over where people live
 ACCESS_KMH = 20      # from a zone to the roads the network knows, and within a zone: small roads, motorbike or foot
