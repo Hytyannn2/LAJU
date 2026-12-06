@@ -203,9 +203,15 @@ NOT_RESTS = (
     (4.78819, 102.01251), (5.39128, 102.23201), (5.47146, 102.22267), (4.96197, 102.01020),
     (6.02156, 101.97650), (5.23068, 102.01027), (5.26824, 102.00952), (5.91779, 102.15620),
     (4.98706, 102.01557), (5.58933, 102.17955), (5.03382, 102.05041), (5.21338, 102.01248),
-    (5.80596, 102.14668), (5.70264, 102.15186), (6.19903, 102.16742), (5.30779, 102.15676))
+    (5.80596, 102.14668), (5.70264, 102.15186), (6.19903, 102.16742), (5.30779, 102.15676),
+    # rail: rows 91 Gua Musang, 106 Pasir Mas: the room to wait is nearby, not at the station (NEW_RESTS; owner, 2026-12-07)
+    (4.87886, 101.96672), (6.04271, 102.14237))
 NEW_RESTS = ((6.10993, 102.24395),  # the gravel lot in front of Dewan Badminton PBNK (owner, 2026-12-02), not in OSM
-             (6.11534, 102.23085))  # UiTM Kota Bharu (sheet row 224: big car park outside; owner, 2026-12-04)
+             (6.11534, 102.23085),  # UiTM Kota Bharu (sheet row 224: big car park outside; owner, 2026-12-04)
+             # owner, 2026-12-07 (sheet rows 77, 91, 106):
+             (4.89129, 101.97495),  # open space near G-Orange Mall Gua Musang (the mall itself is in NOT_RESTS)
+             (4.87951, 101.96791),  # Muse Ecopark, behind Gua Musang station
+             (6.04187, 102.14237))  # resting place by Pasir Mas station
 MIN_ROUTE_MIN = 15   # minutes one way a route should take at least (sim.SHORT): the GA and the AI made 2-8 min stubs for
                      # coverage (2026-11-07); BAS.MY's shortest runs 24
 REST_RUN = 10        # minutes there and back a route end may lie from a rest place (5 min each way): GA 5 min on 64 buses
