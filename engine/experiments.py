@@ -365,7 +365,7 @@ def sweep(routes=(12, 16, 20, 24, 32), buses=(64, 100, 200), seconds=300):
           flush=True)
     for R in routes:
         for B in buses:
-            name = f"Routes {R}: {B} buses"
+            name = f"Routes {R or 'free'}: {B} buses"
             server.design(rl.target().model_copy(update={"name": name, "optimizer": "rl+ga", "seconds": seconds,
                                                          "n_routes": R, "max_buses": B}))
             e = exam.exam(*exam.load(name))
@@ -401,7 +401,7 @@ def price(values=(10, 25, 50), routes=(16, 32), seconds=300):
           f"{'net RM':>9} {'RM/rider':>8} {'shortest':>8}  {'worst 3 districts, access':<44} {'SK Kota -> KB Mall':>18}", flush=True)
     for R in routes:
         for V in values:
-            name = f"Price RM {V:g}: {R} routes"
+            name = f"Price RM {V:g}: {R or 'free'} routes"
             server.design(rl.target().model_copy(update={"name": name, "optimizer": "rl+ga", "seconds": seconds,
                                                          "n_routes": R, "max_buses": 0, "max_vh": 0, "max_bus_km": 0,
                                                          "rider_value": V}))

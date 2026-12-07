@@ -6,6 +6,8 @@ import torch
 import routes
 import sim
 
+FREE = (8, 40)  # T-F1 step 4: total route counts the AI may pick when n_routes is 0
+
 
 @torch.no_grad()
 def sample(p, n_routes, n=64, seconds=None, locked=(), seed=0, k=16, net=None):
@@ -32,9 +34,10 @@ def sample(p, n_routes, n=64, seconds=None, locked=(), seed=0, k=16, net=None):
 
 
 @torch.no_grad()
-def lns(p, n_routes, start, seconds, locked=(), seed=0, k=16, net=None, log=None):
+def lns(p, n_routes, start, seconds, locked=(), seed=0, k=16, net=None, log=None, counts=None):
     """Destroy and repair (plan.md T-B2): drop 1-3 free routes (half the time the least-used per bus), let the policy redraw
-    them around the rest, keep the best repair if it beats the incumbent. Returns the incumbent's free routes."""
+    them around the rest, keep the best repair if it beats the incumbent. counts=(lo, hi) (totals): a move may also add or
+    drop a route within them. Returns the incumbent's free routes."""
     import random
 
     import rl
@@ -55,9 +58,13 @@ def lns(p, n_routes, start, seconds, locked=(), seed=0, k=16, net=None, log=None
             drop = set(sorted(range(len(free)), key=per.__getitem__)[:q])
         else:
             drop = set(rng.sample(range(len(free)), q))
-        G.locked = locked + [r for i, r in enumerate(free) if i not in drop]
-        cand = min(((sim.key(m), rs, m) for rs in rl.rollout(net, G, k, gen=gen, H=H)[0] for m in [sim.evaluate(p, rs)]),
-                   key=lambda t: t[0])
+        kept = [r for i, r in enumerate(free) if i not in drop]
+        G.locked, t = locked + kept, G.R - len(locked)
+        if counts:  # ponytail: G's city features keep the start count; rebuild the Graph if the count drifts far
+            t = min(max(len(free) + rng.choice((-1, 0, 1)), max(1, counts[0] - len(locked))), counts[1] - len(locked))
+            G.R = len(locked) + t
+        cand = min(((sim.key(m), rs, m) for rs in rl.rollout(net, G, 1 if t == len(kept) else k, gen=gen, H=H)[0]
+                    for m in [sim.evaluate(p, rs)]), key=lambda c: c[0])
         won = cand[0] < best
         if log:
             log(q, sorted(drop), cand[0], won)
@@ -66,14 +73,25 @@ def lns(p, n_routes, start, seconds, locked=(), seed=0, k=16, net=None, log=None
     return free
 
 
-def design(p, n_routes, locked=(), seconds=300.0, seed=0):
+def design(p, n_routes, locked=(), seconds=300.0, seed=0, free=FREE):
     """Today's design (server.design, rl+ga): best of 64 samples, then destroy-and-repair for the rest of the time.
+    n_routes 0: the AI picks the total within `free` (64 samples over its counts, lns then moves it along them).
     The GA was dropped after the Stage 2 benchmark (LNS beat it in 10 of 10 seeds); T-B4 may bring it back only if it wins. -> locked + free routes."""
     t0 = time.time()
-    res = sample(p, n_routes, n=64, seconds=seconds / 4, locked=locked, seed=seed)  # 64 distinct, at most a quarter of the time
+    if n_routes:
+        res = sample(p, n_routes, n=64, seconds=seconds / 4, locked=locked, seed=seed)  # 64 distinct, at most a quarter of the time
+        counts = None
+    else:
+        cs = [c for c in range(free[0], free[1] + 1, 4) if c > len(locked)]
+        if not cs:
+            return [list(r) for r in locked]
+        pool = sum((sample(p, c, n=64 // len(cs) + 1, seconds=seconds / 4 / len(cs), locked=locked, seed=seed) for c in cs), [])
+        res, counts = sorted(pool, key=lambda c: c[0]), free
     if not res:
         return [list(r) for r in locked]
-    return [list(r) for r in locked] + lns(p, n_routes, res[0][1], max(1.0, seconds - (time.time() - t0)), locked, seed=seed)
+    n_routes = len(locked) + len(res[0][1])
+    return [list(r) for r in locked] + lns(p, n_routes, res[0][1], max(1.0, seconds - (time.time() - t0)), locked, seed=seed,
+                                            counts=counts)
 
 
 if __name__ == "__main__":  # self-check on Mandl: valid sets, sorted by key, best no worse than the greedy first draw
@@ -96,4 +114,11 @@ if __name__ == "__main__":  # self-check on Mandl: valid sets, sorted by key, be
     assert design(p, 2, d[:2], seconds=2) == [list(r) for r in d[:2]]  # all routes locked -> returned as-is
     d2 = design(p, 6, d[:1], seconds=6, seed=1)  # a locked route stays first
     assert len(d2) == 6 and d2[0] == d[0] and routes.valid(p, d2), d2
-    print("search ok:", len(res), "distinct sets, best key", res[0][0], "-> lns", sim.key(sim.evaluate(p, out)))
+    fc = lns(p, 6, res[0][1], 5, counts=(4, 8))  # the count may move within 4-8
+    assert 4 <= len(fc) <= 8 and routes.valid(p, fc) and sim.key(sim.evaluate(p, fc)) <= res[0][0], "lns with counts got worse"
+    t = time.time()
+    d0 = design(p, 0, seconds=6, seed=1, free=(4, 8))  # the AI picks the count
+    assert time.time() - t < 9, "free-count design over budget"
+    assert 4 <= len(d0) <= 8 and routes.valid(p, d0), d0
+    print("search ok:", len(res), "distinct sets, best key", res[0][0], "-> lns", sim.key(sim.evaluate(p, out)),
+          "| free count:", len(fc), "then", len(d0), "routes")

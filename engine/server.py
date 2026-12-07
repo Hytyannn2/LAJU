@@ -46,7 +46,7 @@ Headway = Annotated[float, Field(ge=2, le=120)]
 class DesignRequest(BaseModel):
     name: str = Field("", max_length=100)
     bbox: tuple[float, float, float, float]  # south, west, north, east: the planner's map view
-    n_routes: int = Field(6, ge=1, le=60)
+    n_routes: int = Field(6, ge=0, le=60)  # 0 = the AI picks 8-40 (rl+ga only, T-F1 step 4)
     n_stops: int = Field(60, ge=5, le=150)  # key stops the AI places
     optimizer: Literal["baseline", "ga", "rl", "rl+ga"] = "ga"
     seconds: float = Field(20, ge=1, le=600)
@@ -100,7 +100,7 @@ def _problem(req):
         raise HTTPException(422, str(err))
     if req.rider_value:
         p = dataclasses.replace(p, rider_value=req.rider_value)  # a copy: kelantan.build may be cached
-    return p, net, max(req.n_routes, len(req.locked)), net["locked"]
+    return p, net, req.n_routes and max(req.n_routes, len(req.locked)), net["locked"]
 
 
 def _routes(d, p, net, lk):
@@ -193,6 +193,8 @@ def basmy_live(minutes: float = 5):
 @app.post("/design")
 def design(req: DesignRequest):
     t0, e0 = time.time(), sim.EVALS
+    if not req.n_routes and req.optimizer != "rl+ga":  # checked before the map is built (k == 0 exactly when n_routes is 0)
+        raise HTTPException(422, "n_routes 0 (the AI picks the count) needs rl+ga")
     p, net, k, lk = _problem(req)
     pl = routes.pool(p, lk) if req.optimizer == "ga" else None  # T-B3; None under 3 GB free
     try:
@@ -388,6 +390,7 @@ def train(rid: str, stops: bool = False):
             d = json.loads(f.read_text())
             req = DesignRequest(**d["input"])
             p, net, k, lk = _problem(req)
+            k = k or len(d["output"]["routes"])  # the AI picked the count (n_routes 0): the GA keeps the one it picked
             if k <= len(lk):
                 raise HTTPException(422, "every route is locked: nothing to train")
             d["input"] = req.model_dump()  # older runs get today's defaults (the route-time cap) written down
