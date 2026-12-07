@@ -3,10 +3,14 @@ starts at, the stop it heads for next (the bus takes the quickest road path ther
 is the sim.py score of the finished set: the same score the GA and the planner see. Routes start and end only where a bus
 can wait (Problem.rest_end), and end only once they run Problem.min_route_min. The network reads the buses to share, so one policy serves any number of buses.
 
-Training: REINFORCE with a shared baseline (Kool et al. 2019; Kwon et al. 2020, POMO): k route sets are sampled for one
-city and each becomes more or less likely by how much better or worse it scored than the k's mean. Cities: random
-planner map views of Kelantan, from one town to the whole state (kelantan.build, RM score), and random synthetic cities
-(minutes score, like Mandl). No per-graph-size weights: a deep encoder reads the city once (road links, who travels
+Training (T-F1 step 5, plan.md T-C3): imitate the best found. k route sets are sampled for one city; the best by
+sim.key goes into an archive (one entry per training map, models/archive.json, kept across nights) when it beats the
+entry there; then one cross-entropy step makes the archive's design likelier (expert iteration, Anthony et al. 2017;
+self-imitation, Oh et al. 2018). The learning rate decays over the night (cosine, to a tenth: T-C1). Before 2026-12-08:
+REINFORCE with a shared baseline (Kool et al. 2019; Kwon et al. 2020, POMO), which ranks by `score` (no price) and
+plateaued. Cities: random planner map views of Kelantan, from a third of the state to all of it, at 8-40 routes, half
+with a fleet of buses and half in price mode (kelantan.build, RM score), and random synthetic cities (minutes score,
+like Mandl). No per-graph-size weights: a deep encoder reads the city once (road links, who travels
 where), a one-layer decoder reads the design so far at every decision. One policy runs on 15 stops or 150.
 
 Design time (active search, Bello et al. 2017; Hottung et al. 2022): the same update keeps running on the planner's own
@@ -23,6 +27,7 @@ map, so the policy learns that city while it searches. The answer is the best ro
 """
 import copy
 import json
+import math
 import pickle
 import socket
 import sys
@@ -44,7 +49,7 @@ MODEL = HERE / "models" / "route_gnn.pt"
 CHECKPOINTS = HERE / "models" / "checkpoints"  # the training network every CHECKPOINT_MIN awake minutes (plan.md T-A7)
 CHECKPOINT_MIN = 30   # a crash, a closed window or a flat battery loses at most this much training
 KEEP_CHECKPOINTS = 5  # the newest ones stay
-FS, FD = 16, 14       # node features: per city (Graph.x) and per decision (Rollouts.features)
+FS, FD = 17, 14       # node features: per city (Graph.x) and per decision (Rollouts.features); FS 16 before 2026-12-08
 SYNTHETIC = 0.2       # share of training cities that are synthetic (minutes score, keeps Mandl in reach)
 ENTROPY = 0.01        # exploration bonus per decision
 CHUNK = 20_000        # nodes per batch when re-running the decisions with gradients (bounds memory)
@@ -98,9 +103,10 @@ class Graph:
             near = near / max(near.max(), 1e-9)
         rest = none if p.rest_min is None else np.minimum(p.rest_min, 60) / 60
         hub, rail = (none if x is None else x.astype(float) for x in (p.hubs, p.rail))
-        self.bus_min = p.budget * p.headways[1] if p.budget and p.headways else float("inf")  # buses x a route's minimum service
-        city = [bool(p.headways), p.max_len / 15, (p.max_route_min or 0) / 120, n_routes / 30, p.budget / 100,
-                p.budget / max(n_routes, 1) / 10]
+        bud = 0.0 if p.rider_value else p.budget  # price mode (T-F1): no fleet, the value of a rider instead
+        self.bus_min = bud * p.headways[1] if bud and p.headways else float("inf")  # buses x a route's minimum service
+        city = [bool(p.headways), p.max_len / 15, (p.max_route_min or 0) / 120, n_routes / 30, bud / 100,
+                bud / max(n_routes, 1) / 10, p.rider_value / 50]
         f = lambda a: torch.from_numpy(np.asarray(a, np.float32))
         self.A, self.T = f(A / A.sum(1, keepdims=True)), f(dem / tot[:, None])
         self.dem, self.tot = f(dem), f(tot)
@@ -116,7 +122,7 @@ class Graph:
         leave = lambda t: torch.where(ends, 0.0, t.float().masked_fill((self.hops == 0) | ~ends, float("inf")).amin(1))
         self.rest_hops, self.rest_mins = leave(self.hops), leave(self.minutes)  # to the nearest place a route may end
         self.x = f(np.column_stack([xy, tot / tot.max(), adj.sum(1) / adj.sum(1).max(), walk, ends.numpy(), rest, hub, rail, near,
-                                    np.broadcast_to(city, (n, 6))]))
+                                    np.broadcast_to(city, (n, len(city)))]))
 
 
 class Rollouts:
@@ -265,7 +271,7 @@ def learn(net, opt, G, k=16, gen=None):
     sets, trace = rollout(net, G, k, gen=gen)
     score = np.array([evaluate(G.p, rs)["score"] for rs in sets])
     c = np.log(score)
-    adv = torch.from_numpy((c.mean() - c) / (c.std() + 1e-9)).float()
+    adv = torch.from_numpy((c.mean() - c) / max(c.std(), 0.05)).float()  # floor (plan.md T-C1): near-alike samples' luck stays small
     opt.zero_grad()
     H = net.encode(G)
     step = max(1, CHUNK // (k * G.n))
@@ -282,11 +288,56 @@ def learn(net, opt, G, k=16, gen=None):
     return sets, score
 
 
+def single(trace, b):
+    """Rollout b's own decisions out of rollout()'s trace of k: the trace of that one route set (k = 1)."""
+    return [(x[b: b + 1], e[b: b + 1], m[b: b + 1], a[b: b + 1], v[b: b + 1]) for x, e, m, a, v in trace if v[b]]
+
+
+@torch.no_grad()
+def replay(G, acts):
+    """The decisions that build the route set the actions `acts` built on G (a trace, k = 1), or None if G's rules no
+    longer allow one of them (plan.md rl.trace, T-C3)."""
+    s, trace = Rollouts(G, 1), []
+    for a in acts:
+        m = s.mask()
+        if not s.alive[0] or not m[0, a]:
+            return None
+        trace.append((s.features(m), s.end.clone(), m, torch.tensor([a]), s.alive.clone()))
+        s.act(trace[-1][3])
+    return None if s.alive[0] else trace
+
+
+def imitate(net, opt, G, trace):
+    """One cross-entropy step towards the decisions of one route set (plan.md T-C3: imitate the best found), with the
+    entropy bonus. -> the loss per decision"""
+    opt.zero_grad()
+    H, step, total = net.encode(G), max(1, CHUNK // G.n), 0.0
+    for i in range(0, len(trace), step):
+        x, end, m, a, _ = (torch.cat(t) for t in zip(*trace[i: i + step]))
+        logp = torch.log_softmax(net(H, G, x, end).masked_fill(~m, -1e9), -1)
+        ent = -(logp.exp() * logp).sum(-1)
+        loss = -(logp.gather(1, a[:, None]).squeeze(1) + ENTROPY * ent).sum() / len(trace)
+        loss.backward(retain_graph=i + step < len(trace))
+        total += float(loss.detach())
+    nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+    opt.step()
+    return total
+
+
+def _weights(w):
+    """A saved network's weights (state dict); one from before the rider's value feature (FS 16, before 2026-12-08)
+    reads it as a zero input, so it designs exactly as before."""
+    i = w["inp.weight"]
+    if i.shape[1] < FS:
+        w["inp.weight"] = torch.cat([i, torch.zeros(len(i), FS - i.shape[1])], 1)
+    return w
+
+
 def _load():
     if not MODEL.exists():
         raise FileNotFoundError(f"no trained policy at {MODEL}; run: python rl.py")
     net = Net()
-    net.load_state_dict(torch.load(MODEL))
+    net.load_state_dict(_weights(torch.load(MODEL)))
     return net.eval()
 
 
@@ -345,12 +396,14 @@ def synthetic(rng, n_min=10, n_max=60):
 
 
 def kelantan_cities(count, seed):
-    """Random planner map views of Kelantan for the MVP (planner, 2026-11-07): 16 routes, as BAS.MY runs, on a third of the
-    state to all of it (60-150 key stops), 56-100 buses to share (3.5-6.25 a route; at 64 the minimum services take every
-    bus): [(Problem, number of routes)]. One city in 3 is the whole state at 150 key stops, the map v2 is judged on. Before:
-    a town to the state, 2-60 routes, 2-12 buses a route, which taught the AI to chop routes into stubs to fit too few
-    buses. ponytail: the routes and buses fixed; letting the AI choose them needs a price per bus first."""
+    """Random planner map views of Kelantan (T-F1 step 5, 2026-12-08): a third of the state to all of it (60-150 key
+    stops), 8-40 routes (search.FREE); half with a fleet of 30-400 buses (3.5-10 a route), half in price mode at RM 10-60
+    a rider a day with no fleet cap: [(Problem, number of routes)]. One city in 3 is the whole state at 150 key stops, the
+    map v2 is judged on. 2026-11-07 to 12-08: 16 routes and 56-100 buses, as BAS.MY runs. Before that: a town to the
+    state, 2-60 routes, 2-12 buses a route, which taught the AI to chop routes into stubs to fit too few buses (hence 3.5
+    buses a route at least)."""
     import kelantan
+    from search import FREE
     from server import KELANTAN
 
     rng = np.random.default_rng(seed)
@@ -373,10 +426,14 @@ def kelantan_cities(count, seed):
         except ValueError:
             continue
         if len(p.od) >= 40 and p.od.sum() > 0:
-            k = 16
-            p.budget = int(round(k * np.exp(rng.uniform(np.log(3.5), np.log(6.25)))))
+            k = int(rng.integers(FREE[0], FREE[1] + 1))
+            if rng.random() < 0.5:  # any fleet; both set every time: the whole state's copies share one first map
+                p.budget, p.rider_value = float(min(max(round(k * np.exp(rng.uniform(np.log(3.5), np.log(10)))), 30), 400)), 0.0
+            else:  # any price
+                p.budget, p.rider_value = 0.0, float(np.exp(rng.uniform(np.log(10), np.log(60))))
             out.append((p, k))
-            print(f"city {len(out)}/{count}: {len(p.od)} stops, {k} routes, {p.budget} buses", flush=True)
+            print(f"city {len(out)}/{count}: {len(p.od)} stops, {k} routes, "
+                  + (f"{p.budget:.0f} buses" if p.budget else f"RM {p.rider_value:.0f} a rider"), flush=True)
     return out
 
 
@@ -451,7 +508,7 @@ def _write(f, d):
         pass
 
 
-def cities_file(regime="product"):
+def cities_file(regime="free"):
     """The Kelantan training maps of today's score version (plan.md T-A6): built when missing, never mixed with maps
     pickled under older rules (each set is ~840 MB; older ones stay until the planner deletes them). Maps with the ECRL
     stations (kelantan.ECRL_ON) are a set of their own."""
@@ -486,12 +543,17 @@ def _awake(on):
         ctypes.windll.kernel32.SetThreadExecutionState(0x80000001 if on else 0x80000000)  # continuous + system required
 
 
-def _worker(rank, net, stop, lr, k, seed, threads, steps, evals, maps):
+def _worker(rank, net, stop, lr, k, seed, threads, steps, evals, maps, archive, frac):
+    """One training process: per map, k samples; the best goes into the archive when it beats the entry there; one
+    imitation step towards the archive's design (synthetic cities: towards this visit's best, no archive)."""
     torch.set_num_threads(threads)
     cities = pickle.loads(maps.read_bytes())
     rng, gen = np.random.default_rng(seed + rank), torch.Generator().manual_seed(seed + rank)
-    opt, graphs, seen, counted = torch.optim.Adam(net.parameters(), lr), {}, [], sim.EVALS
+    opt, graphs, won, counted = torch.optim.Adam(net.parameters(), lr), {}, [], sim.EVALS
     while not stop.is_set():
+        for g in opt.param_groups:  # cosine decay over the night, to a tenth (plan.md T-C1)
+            g["lr"] = lr * (0.1 + 0.45 * (1 + math.cos(math.pi * min(frac.value, 1.0))))
+        i = None
         if rng.random() < SYNTHETIC:
             G = Graph(synthetic(rng), int(rng.integers(3, 9)))
         else:
@@ -499,35 +561,45 @@ def _worker(rank, net, stop, lr, k, seed, threads, steps, evals, maps):
             if i not in graphs and len(graphs) >= CACHED:
                 graphs.pop(next(iter(graphs)))  # oldest out: a 16 GB laptop ran out of memory with all 300 kept
             G = graphs[i] if i in graphs else graphs.setdefault(i, Graph(*cities[i]))
-        if not hasattr(G, "base"):
-            G.base = evaluate(G.p, routes.baseline(G.p, G.R))["score"]
-        seen.append(learn(net, opt, G, k, gen)[1].mean() / G.base)
+        sets, trace = rollout(net, G, k, gen=gen)
+        keys = [sim.key(evaluate(G.p, rs)) for rs in sets]
+        b = min(range(k), key=keys.__getitem__)
+        old = archive.get(i) if i is not None else None
+        tr = None if old is None or keys[b] < tuple(old[0]) else replay(G, old[1])
+        if tr is None:  # a better design (or the archived one no longer replays under today's rules): it becomes the entry
+            tr = single(trace, b)
+            if i is not None:  # ponytail: two workers on one map at once may keep the worse of their two; rare, no lock
+                archive[i] = (keys[b], [int(t[3]) for t in tr])
+        won.append(old is not None and keys[b] < tuple(old[0]))
+        imitate(net, opt, G, tr)
         with steps.get_lock():
             steps.value += 1
         with evals.get_lock():  # this process's sim.evaluate calls, for the run's record
             evals.value += sim.EVALS - counted
         counted = sim.EVALS
-        if rank == 0 and len(seen) % 100 == 0:
-            print(f"        worker 0: sampled/baseline over its last 100 cities {np.mean(seen[-100:]):.3f}", flush=True)
+        if rank == 0 and len(won) % 100 == 0:
+            print(f"        worker 0: of its last 100 maps, {sum(won[-100:])} got a better design in the archive", flush=True)
 
 
-def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None, awake=True):
+def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None, awake=True, maps=None):
     """Train for `minutes` the computer is awake (from scratch, or from the weights file `start`): `workers` processes update one shared
     network (Hogwild, Recht et al. 2011). Saves the network to `out` whenever it beats the best so far (the file already
     there included) on held-out cities, best of 8 samples. Progress for the website goes to out.with_suffix('.json'), and
     every LIVE_S seconds the policy's design of the Kelantan network to server.RL_LIVE (the website's AI training map).
-    Every CHECKPOINT_MIN awake minutes the network also goes to CHECKPOINTS; awake: Windows does not sleep on idle
-    meanwhile. The run ends with an experiment record (results/exp-*.json)."""
+    Every CHECKPOINT_MIN awake minutes the network also goes to CHECKPOINTS, and the archive of the best design per
+    training map to archive.json beside `out` (kept for the next night while the maps and score version stay); awake:
+    Windows does not sleep on idle meanwhile. The run ends with an experiment record (results/exp-*.json)."""
     from torch import multiprocessing
 
     mp = multiprocessing.get_context("spawn")  # Windows' way; Linux's default, fork, hangs the workers: 0 updates
     import experiments
+    import search
     import server
 
-    t0, maps = time.time(), cities_file()
+    t0, maps = time.time(), maps or cities_file()
     config = {"minutes": minutes, "workers": workers, "lr": lr, "k": k, "seed": seed, "out": out, "start": start,
-              "maps": maps, "regime": "product", "synthetic": SYNTHETIC, "entropy": ENTROPY, "cached": CACHED,
-              "target": TARGET, "checkpoint_min": CHECKPOINT_MIN}
+              "maps": maps, "regime": "free", "routes": search.FREE, "rule": "imitate the archive (T-C3), cosine lr (T-C1)",
+              "synthetic": SYNTHETIC, "entropy": ENTROPY, "cached": CACHED, "target": TARGET, "checkpoint_min": CHECKPOINT_MIN}
     print(f"training maps: {maps}", flush=True)
     if not maps.exists():
         maps.with_suffix(".part").write_bytes(pickle.dumps(kelantan_cities(300, seed=1)))
@@ -537,33 +609,50 @@ def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None,
     val = [Graph(p, r) for p, r in kelantan_cities(6, seed=999)] + [Graph(synthetic(vr), int(vr.integers(3, 9))) for _ in range(3)]
     show, shown = showcase(), {"n": 0, "name": TARGET}
     val.append(show[0])
-    base = [evaluate(G.p, routes.baseline(G.p, G.R))["score"] for G in val]
+    def cost(p, m):
+        """Lower is better and above 0: the score; in price mode the RM a day the buses cost plus the riders not won at
+        the map's price (net value seen from the other side: trips are fixed), times 1 + violation."""
+        if not p.rider_value:
+            return m["score"]
+        return max(m["cost_day"] + p.rider_value * (p.od.sum() - m["riders"]), 1.0) * (1 + m["violation"])
+
+    base = [cost(G.p, evaluate(G.p, routes.baseline(G.p, G.R))) for G in val]
 
     def held_out(net):
         """(mean cost vs the baseline, what its designs look like on the Kelantan maps: trip-weighted shares, totals)."""
-        best_m = [min((evaluate(G.p, rs) for rs in _samples(net, G, 8)), key=lambda m: m["score"]) for G in val]
+        best_m = [min((evaluate(G.p, rs) for rs in _samples(net, G, 8)), key=sim.key) for G in val]
         kel = [(G.p.od.sum(), m) for G, m in zip(val, best_m) if G.p.headways]
         w = np.array([t for t, _ in kel]) / sum(t for t, _ in kel)
         look = {k: float(np.dot(w, [m[k] for _, m in kel])) for k in ("d0", "unserved", "att", "walk")}
         look |= {k: float(sum(m[k] for _, m in kel)) for k in ("fleet", "total_km", "riders", "covered")}
         look |= {c: sum(m["category"].count(c) for _, m in kel) for c in ("shuttle", "local", "intertown")}
-        return float(np.exp(np.mean([np.log(m["score"] / b) for m, b in zip(best_m, base)]))), look  # geometric: no map outweighs
+        return float(np.exp(np.mean([np.log(cost(G.p, m) / b) for G, m, b in zip(val, best_m, base)]))), look  # geometric: no map outweighs
 
     best, seen = np.inf, None  # seen: what the best policy's designs look like
     if out.exists():  # never replace a better policy
         try:
             old = Net()
-            old.load_state_dict(torch.load(out))
+            old.load_state_dict(_weights(torch.load(out)))
             best, seen = held_out(old)
         except RuntimeError:  # an older network design
             pass
     torch.manual_seed(seed)
     net = Net()
     if start:
-        net.load_state_dict(torch.load(start))
+        net.load_state_dict(_weights(torch.load(start)))
     net.share_memory()
-    steps, evals, stop = mp.Value("i", 0), mp.Value("q", 0), mp.Event()
-    procs = [mp.Process(target=_worker, args=(r, net, stop, lr, k, seed, max(1, 8 // workers), steps, evals, maps))
+    af, manager = out.with_name("archive.json"), mp.Manager()
+    a = json.loads(af.read_text()) if af.exists() else {}
+    same = a.get("maps") == maps.name and a.get("score_version") == sim.SCORE_VERSION  # else its designs are of other maps
+    archive = manager.dict({int(i): (tuple(e[0]), e[1]) for i, e in a["entries"].items()} if same else {})
+    print(f"archive: {len(archive)} maps with a best design so far", flush=True)
+
+    def keep_archive():
+        _write(af, {"maps": maps.name, "score_version": sim.SCORE_VERSION, "saved": time.strftime("%Y-%m-%d %H:%M"),
+                    "entries": {str(i): [list(e[0]), e[1]] for i, e in archive.items()}})
+
+    steps, evals, stop, frac = mp.Value("i", 0), mp.Value("q", 0), mp.Event(), mp.Value("d", 0.0)
+    procs = [mp.Process(target=_worker, args=(r, net, stop, lr, k, seed, max(1, 8 // workers), steps, evals, maps, archive, frac))
              for r in range(workers)]
     for x in procs:
         x.start()
@@ -575,6 +664,7 @@ def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None,
         while live:
             live = any(x.is_alive() for x in procs)
             s, last = s + min(time.time() - last, 300), time.time()  # minutes awake: a longer gap is the laptop asleep
+            frac.value = s / (60 * minutes)  # the workers' learning rate follows it
             if s >= 60 * minutes:
                 stop.set()
             snap = Net()
@@ -587,6 +677,7 @@ def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None,
             if s - kept >= 60 * CHECKPOINT_MIN:
                 kept = s
                 _checkpoint(snap, s)
+                keep_archive()
             if s - checked >= 60 or not live:
                 checked = s
                 v, look = held_out(snap)
@@ -613,8 +704,9 @@ def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None,
     finally:
         if awake:
             _awake(False)
+        keep_archive()
     experiments.record("train", config, {"best": best, "replaced": replaced, "updates": steps.value, "awake_s": round(s),
-                                         "history": log["history"]},
+                                         "history": log["history"], "archive": len(archive)},
                        seeds={"torch": seed, "workers": [seed + r for r in range(workers)], "maps": 1, "validation": 999},
                        evals=evals.value + sim.EVALS, start=t0)
     return best
@@ -666,6 +758,26 @@ if __name__ == "__main__":
     assert s.features(s.mask()).shape == (2, G.n, FD)
     p.budget = 100.0
     assert not torch.equal(G.x, Graph(p, 6).x)  # the network reads the buses
+    p.rider_value = 25.0  # price mode: no fleet in the features, the rider's value instead
+    x = Graph(p, 6).x
+    assert x.shape[1] == FS and float(x[0, -1]) == 0.5 and not x[:, -3:-1].any(), x[0]
+    p.rider_value = 0.0
+    # T-C3: a sample's own decisions replay to the same features, imitating them makes them likelier, a forbidden one fails
+    G = Graph(p, 6)
+    sets, trace = rollout(net, G, 4, gen=torch.Generator().manual_seed(1))
+    tr = single(trace, 1)
+    rp = replay(G, [int(t[3]) for t in tr])
+    assert rp is not None and len(rp) == len(tr) and all(torch.allclose(u[0], v[0], atol=1e-5) for u, v in zip(tr, rp))
+    assert replay(G, [G.n]) is None  # "end the route" before one starts
+    opt = torch.optim.Adam(net.parameters(), 1e-3)
+    l0 = imitate(net, opt, G, rp)
+    for _ in range(5):
+        l1 = imitate(net, opt, G, rp)
+    assert l1 < l0, (l0, l1)
+    w = Net().state_dict()  # a brain from before the rider's value (FS 16) loads and reads it as zero
+    w["inp.weight"] = w["inp.weight"][:, :16]
+    w = _weights(w)
+    assert w["inp.weight"].shape[1] == FS and not w["inp.weight"][:, 16:].any()
     a = {"riders": 900.0, "covered": 5000.0, "d0": 0.2, "unserved": 0.05, "att": 60.0, "walk": 15.0, "fleet": 100.0, "total_km": 500.0,
          "shuttle": 2, "local": 3, "intertown": 1}
     msg = changes(a, a | {"d0": 0.25, "att": 60.3, "local": 4})  # 0.3 min is under 1%: not mentioned
@@ -673,7 +785,7 @@ if __name__ == "__main__":
     now, sim.SCORE_VERSION = sim.SCORE_VERSION, "v-test"  # new score rules: new training maps, the old file untouched
     import kelantan
 
-    want = f"rl_cities-v-test-product{'-ecrl' if kelantan.ECRL_ON else ''}.pkl"
+    want = f"rl_cities-v-test-free{'-ecrl' if kelantan.ECRL_ON else ''}.pkl"
     assert cities_file().name == want and not cities_file().exists()
     sim.SCORE_VERSION = now
     print("ok", "untrained scores", np.round(np.sort(score), 2).tolist())
