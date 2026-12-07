@@ -46,8 +46,16 @@ def lns(p, n_routes, start, seconds, locked=(), seed=0, k=16, net=None, log=None
     if not free:
         return free
     net, rng = net or rl._load(), random.Random(seed)
-    G, gen = rl.Graph(p, n_routes, locked), torch.Generator().manual_seed(seed)
-    H, end = net.encode(G), time.time() + seconds
+    graphs, gen = {}, torch.Generator().manual_seed(seed)
+
+    def graph(R):  # the city as the policy sees it at R routes (its features read the count), built once per count
+        if R not in graphs:
+            g = rl.Graph(p, R, locked)
+            graphs[R] = g, net.encode(g)
+        return graphs[R]
+
+    G, H = graph(n_routes)
+    end = time.time() + seconds
     best_m = sim.evaluate(p, locked + free)
     best = sim.key(best_m)
     while time.time() < end:
@@ -59,10 +67,11 @@ def lns(p, n_routes, start, seconds, locked=(), seed=0, k=16, net=None, log=None
         else:
             drop = set(rng.sample(range(len(free)), q))
         kept = [r for i, r in enumerate(free) if i not in drop]
-        G.locked, t = locked + kept, G.R - len(locked)
-        if counts:  # ponytail: G's city features keep the start count; rebuild the Graph if the count drifts far
+        t = n_routes - len(locked)
+        if counts:
             t = min(max(len(free) + rng.choice((-1, 0, 1)), max(1, counts[0] - len(locked))), counts[1] - len(locked))
-            G.R = len(locked) + t
+            G, H = graph(len(locked) + t)
+        G.locked = locked + kept
         cand = min(((sim.key(m), rs, m) for rs in rl.rollout(net, G, 1 if t == len(kept) else k, gen=gen, H=H)[0]
                     for m in [sim.evaluate(p, rs)]), key=lambda c: c[0])
         won = cand[0] < best
