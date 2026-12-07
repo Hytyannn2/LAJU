@@ -147,7 +147,7 @@ def _policy(weights=None):
     if weights is None:
         return rl._load()
     net = rl.Net()
-    net.load_state_dict(torch.load(weights))
+    net.load_state_dict(rl._weights(torch.load(weights)))
     return net.eval()
 
 
