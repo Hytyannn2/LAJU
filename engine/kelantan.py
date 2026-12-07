@@ -211,7 +211,8 @@ NEW_RESTS = ((6.10993, 102.24395),  # the gravel lot in front of Dewan Badminton
              # owner, 2026-12-07 (sheet rows 77, 91, 106):
              (4.89129, 101.97495),  # open space near G-Orange Mall Gua Musang (the mall itself is in NOT_RESTS)
              (4.87951, 101.96791),  # Muse Ecopark, behind Gua Musang station
-             (6.04187, 102.14237))  # resting place by Pasir Mas station
+             (6.04187, 102.14237),  # resting place by Pasir Mas station
+             (6.11059, 102.22922))  # unused land behind AEON Mall Kota Bharu (sheet row 70; owner, 2026-12-08)
 MIN_ROUTE_MIN = 15   # minutes one way a route should take at least (sim.SHORT): the GA and the AI made 2-8 min stubs for
                      # coverage (2026-11-07); BAS.MY's shortest runs 24
 REST_RUN = 10        # minutes there and back a route end may lie from a rest place (5 min each way): GA 5 min on 64 buses
