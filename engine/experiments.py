@@ -388,6 +388,43 @@ def sweep(routes=(12, 16, 20, 24, 32), buses=(64, 100, 200), seconds=300):
     return rows
 
 
+def price(values=(10, 25, 50), routes=(16, 32), seconds=300):
+    """Price mode (T-F1 step 3): today's design (server.design, rl+ga) of the state map at each route count x rider value
+    (Problem.rider_value: no fleet cap, bus-km at C_KM, net value a day ranks), each judged by the exam (exam.exam): a row
+    printed as it lands, and all of them recorded. -> rows"""
+    import exam
+    import rl
+    import server
+
+    t0, e0, rows = time.time(), sim.EVALS, []
+    print(f"{'routes':>6} {'value':>6} {'run':>4} {'buses':>5} {'riders':>8} {'cover':>6} {'rural':>6} {'RM a day':>9} "
+          f"{'net RM':>9} {'RM/rider':>8} {'shortest':>8}  {'worst 3 districts, access':<44} {'SK Kota -> KB Mall':>18}", flush=True)
+    for R in routes:
+        for V in values:
+            name = f"Price RM {V:g}: {R} routes"
+            server.design(rl.target().model_copy(update={"name": name, "optimizer": "rl+ga", "seconds": seconds,
+                                                         "n_routes": R, "max_buses": 0, "max_vh": 0, "max_bus_km": 0,
+                                                         "rider_value": V}))
+            e = exam.exam(*exam.load(name))
+            means = {d: float(np.mean(list(v.values()))) for d, v in e["districts"].items()}
+            worst = sorted(means.items(), key=lambda kv: kv[1])[:3]
+            worst_txt = ", ".join(f"{d} {v:.0%}" for d, v in worst)
+            mins, changes = e["trips"]["SK Kota -> KB Mall"]
+            trip = "no bus" if not math.isfinite(mins) else f"{mins:.0f} min, {changes} chg"
+            row = {"name": name, "rider_value": V, "routes": R, "routes_run": e["routes"], "buses": e["buses"],
+                   "riders": e["riders"], "covered_all": e["coverage"]["all"], "covered_rural": e["coverage"]["rural"],
+                   "cost_day": e["cost_day"], "rm_per_rider": e["cost_day"] / max(e["riders"], 1),
+                   "net_day": e["riders"] * V - e["cost_day"], "shortest_route": min(e["route_minutes"], default=math.nan),
+                   "worst": worst, "districts": means, "trips": e["trips"]}
+            rows.append(row)
+            print(f"{R:>6} {V:>6g} {row['routes_run']:>4} {row['buses']:>5} {row['riders']:>8,.0f} {row['covered_all']:>6.0%} "
+                  f"{row['covered_rural']:>6.0%} {row['cost_day']:>9,.0f} {row['net_day']:>9,.0f} {row['rm_per_rider']:>8.1f} "
+                  f"{row['shortest_route']:>4.0f} min  {worst_txt:<44} {trip:>18}", flush=True)
+    record("price", {"routes": list(routes), "values": list(values), "seconds": seconds}, rows, start=t0,
+           evals=sim.EVALS - e0)
+    return rows
+
+
 def speed(generations=20, seed=0):
     """routes.evolve on the state map, serial and on routes.pool: the best score of every generation must match exactly
     (T-B3), and the pooled run's speed-up. Both are timed after their first population, so the pool's workers are warm
@@ -645,6 +682,17 @@ if __name__ == "__main__" and sys.argv[1:2] == ["sweep"]:
     a.add_argument("--seconds", type=float, default=300.0)
     x = a.parse_args()
     sweep(tuple(map(int, x.routes.split(","))), tuple(map(int, x.buses.split(","))), x.seconds)
+    sys.exit()
+if __name__ == "__main__" and sys.argv[1:2] == ["price"]:
+    import argparse
+
+    a = argparse.ArgumentParser()
+    a.add_argument("price")
+    a.add_argument("--routes", default="16,32")
+    a.add_argument("--values", default="10,25,50")
+    a.add_argument("--seconds", type=float, default=300.0)
+    x = a.parse_args()
+    price(tuple(map(float, x.values.split(","))), tuple(map(int, x.routes.split(","))), x.seconds)
     sys.exit()
 if __name__ == "__main__" and sys.argv[1:2] == ["speed"]:
     speed(*(int(x) for x in sys.argv[2:3]))

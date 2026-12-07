@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import re
 import tempfile
@@ -54,6 +55,7 @@ class DesignRequest(BaseModel):
     max_km: float = Field(0, ge=0, le=10_000)
     max_vh: float = Field(0, ge=0, le=100_000)  # vehicle-hours a day the routes may run, 0 = no limit (plan.md T-A3)
     max_bus_km: float = Field(0, ge=0, le=1_000_000)  # bus-km a day, 0 = no limit: with max_vh, BAS.MY's = equal resources
+    rider_value: float = Field(0, ge=0, le=1000)  # RM a day a rider is worth: > 0 = price mode (sim.Problem.rider_value, T-F1)
     max_route_min: float = Field(90, ge=0, le=600)  # longest one-way trip of a route, 0 = no limit
     forced: list[Stop] = Field([], max_length=200)
     locked: list[list[Stop]] = Field([], max_length=60)
@@ -96,6 +98,8 @@ def _problem(req):
                                 req.max_route_min, req.spots or None, req.max_vh, req.max_bus_km)
     except (ValueError, FileNotFoundError) as err:
         raise HTTPException(422, str(err))
+    if req.rider_value:
+        p = dataclasses.replace(p, rider_value=req.rider_value)  # a copy: kelantan.build may be cached
     return p, net, max(req.n_routes, len(req.locked)), net["locked"]
 
 

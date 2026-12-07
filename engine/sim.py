@@ -86,7 +86,7 @@ HEADWAYS = tuple(c[1] for c in CATEGORIES)
 C_KM = 3.4  # RM per bus-km (with empty runs from depots): the contract rate implied for BAS.MY (plan.md §16.4); F-a, T-F1
 C_BUS = 0.0  # RM per bus owned, a day (depreciation, driver): 0 until an operator's figure is known (plan.md §16.4)
 RIDER_VALUE = 25.0  # RM a day one rider is worth (F-b, owner default 2026-11-23): what BAS.MY pays per rider in the model,
-                    # about RM 57,000 a day / 2,318 riders. Only the exam's net value uses it until T-F1 step 3
+                    # about RM 57,000 a day / 2,318 riders. The exam's net value; price mode uses Problem.rider_value (T-F1 step 3)
 
 
 def category(km, stops):
@@ -125,6 +125,7 @@ class Problem:
     budget: float = 0.0                   # buses the routes share (score v3)
     budget_vh: float = 0.0                # vehicle-hours a day they may run, 0 = none (plan.md T-A3: equal resources)
     budget_km: float = 0.0                # bus-km a day they may run, 0 = none
+    rider_value: float = 0.0              # RM a day one rider is worth: set = price mode (T-F1): no fleet cap, key ranks net value; 0 = fleet mode
     must_run: tuple = ()                  # per period: False = a route may not run then (no minimum service); () = all run
     cover_cells: object = None            # sparse (cells, n + links): the key stops and links (cover_links) that cover each
     cover_pop: np.ndarray | None = None   # group of homes (a cell: homes with the same stops near), and its people
@@ -364,8 +365,8 @@ def key(m):
     """Which of two designs is better, from their metrics (plan.md T-O1): feasible beats infeasible, less violation beats
     more, then more riders (a minutes-score problem, Mandl: lower score). Search and imitation only ever ask which design
     is best, so the penalties' fixed exchange rates (section 6.2) leave them; `score` stays for the website and older
-    runs. Smaller is better."""
-    return round(m["violation"], 6), -m["riders"] if "riders" in m else m["score"]
+    runs. Smaller is better. In price mode (Problem.rider_value) net value a day ranks instead of riders."""
+    return round(m["violation"], 6), -m["net_day"] if "net_day" in m else -m["riders"] if "riders" in m else m["score"]
 
 
 def _choose(p, T, reach, wz):
@@ -376,7 +377,7 @@ def _choose(p, T, reach, wz):
     return tuple(1 / (1 + np.exp(np.minimum(THETA * g, 700))) for g in (gap, gap - LIFT_MIN))
 
 
-def _share(budget, cycle, rate, floor, hours=None, km=None, vh_max=0.0, km_max=0.0, must_run=()):
+def _share(budget, cycle, rate, floor, hours=None, km=None, vh_max=0.0, km_max=0.0, must_run=(), value=0.0):
     """Clock-face headways (CLOCK) per route and period of the day for a budget of buses. Each route starts at the
     longest one within its floor (floor (routes, periods): the longest headway allowed, the minimum service or less so
     that no bus is over-full); then the step to the next shorter headway that saves most waiting per extra bus goes first
@@ -392,7 +393,9 @@ def _share(budget, cycle, rate, floor, hours=None, km=None, vh_max=0.0, km_max=0
     2026-11-14). When the floors alone break a budget, optional (route, period) cells stop, the fewest boardings per bus
     first, while that relieves a broken budget (a route keeps at least one period). With vh_max or km_max every step
     comes from one queue over all routes and periods, and a step runs only while its period's buses, the day's
-    vehicle-hours and its bus-km all fit. -> also the vehicle-hours and the bus-km the floors need beyond vh_max, km_max"""
+    vehicle-hours and its bus-km all fit. -> also the vehicle-hours and the bus-km the floors need beyond vh_max, km_max.
+    value (RM a day a rider is worth; 0 = fleet mode) is price mode (T-F1): the budget is then inf, and a step runs only
+    while the riders its shorter wait wins are worth its bus-km."""
     nr, nk = rate.shape
     start = np.maximum(np.searchsorted(CLOCK, floor + 1e-9, side="right") - 1, 0)
     need = lambda r, i: max(1, math.ceil(cycle[r] / CLOCK[i] - 1e-9))
@@ -438,7 +441,7 @@ def _share(budget, cycle, rate, floor, hours=None, km=None, vh_max=0.0, km_max=0
             push(r)
         return i, b, used, last if short else 0.0
 
-    if vh_max or km_max:  # one queue: the day's vehicle-hours and bus-km are shared by every period
+    if vh_max or km_max or value:  # one queue: the day's vehicle-hours and bus-km are shared by every period
         i, b = start.copy(), np.where(on, nb, 0)
         fleet, vh = b.sum(0), float((b * hours).sum())
         kd, heap = sum(day_km(r, k, i[r, k]) for r, k in zip(*np.nonzero(on))), []
@@ -456,6 +459,11 @@ def _share(budget, cycle, rate, floor, hours=None, km=None, vh_max=0.0, km_max=0
             if -v <= 0:
                 break
             dk = day_km(r, k, i[r, k] - 1) - day_km(r, k, i[r, k])
+            # ponytail: price mode's riders = boardings x THETA x felt minutes saved, the linear logit slope (ignores 1 - bus
+            # share); boardings, not riders; C_BUS charged per period-step though the fleet is the busiest period's; depot empty km not priced
+            if value and (value * rate[r, k] * hours[k] * THETA * WAIT_WEIGHT * (CLOCK[i[r, k]] - CLOCK[i[r, k] - 1]) / 2
+                          < C_KM * dk + C_BUS * db):
+                continue  # price mode: the riders the shorter wait wins are worth less than the step's bus-km
             if fleet[k] + db > budget or vh_max and vh + db * hours[k] > vh_max or km_max and kd + dk > km_max:
                 continue  # does not fit, and never will: what is spent is never given back
             i[r, k], b[r, k], fleet[k], vh, kd = i[r, k] - 1, b[r, k] + db, fleet[k] + db, vh + db * hours[k], kd + dk
@@ -468,7 +476,8 @@ def _share(budget, cycle, rate, floor, hours=None, km=None, vh_max=0.0, km_max=0
         heads = np.where(on, np.array([[CLOCK[j] for j in x[0]] for x in out], float).reshape(nk, nr).T, np.inf)
         b = np.array([x[1] for x in out], int).reshape(nk, nr).T
     fleet, vh, kd = floors()
-    return heads, b, max(0, int(fleet.max(initial=0)) - int(budget)), max(0.0, float(vh)), max(0.0, float(kd))
+    return (heads, b, max(0, int(fleet.max(initial=0)) - int(budget)) if math.isfinite(budget) else 0,
+            max(0.0, float(vh)), max(0.0, float(kd)))
 
 
 def _v3(p, routes, cats, floor_h, route_km, fixed=None, detail=False):
@@ -529,8 +538,9 @@ def _v3(p, routes, cats, floor_h, route_km, fixed=None, detail=False):
         peak = np.array([x.max(0) for x in paths["loads"]]).reshape(nr, len(hours)) / hours * PEAK_HOUR  # busiest hour
         seats = np.array([CATEGORIES[c][2] for c in cats], float)[:, None]
         floor = np.minimum(np.array(floor_h, float)[:, None], 60 * seats / np.maximum(peak, 1e-9))
-        heads, buses, over, over_vh, over_km = _share(p.budget, cycle, np.array(paths["boardings"]).reshape(nr, len(hours)) / hours,
-                                                      floor, hours, route_km, p.budget_vh, p.budget_km, p.must_run)
+        heads, buses, over, over_vh, over_km = _share(math.inf if p.rider_value else p.budget,
+                                                      cycle, np.array(paths["boardings"]).reshape(nr, len(hours)) / hours,
+                                                      floor, hours, route_km, p.budget_vh, p.budget_km, p.must_run, p.rider_value)
     else:
         heads = np.broadcast_to(np.array(fixed, float).reshape(nr, -1), (nr, len(hours)))
         buses, over = np.where(np.isfinite(heads), np.maximum(1, np.ceil(cycle[:, None] / heads - 1e-9)), 0).astype(int), 0
@@ -582,7 +592,9 @@ def _v3(p, routes, cats, floor_h, route_km, fixed=None, detail=False):
         U = np.triu(pairs + pairs.transpose(0, 2, 1))
         m["pairs"] = [[[int(a), int(b), round(float(U[i, a, b]))] for a, b in zip(*np.unravel_index(
             np.argsort(U[i], None)[::-1][:3], (n, n))) if U[i, a, b] > 0] for i in range(nr)]
-    m["cost_day"] = C_KM * (m["bus_km_day"] + m["empty_km_day"]) + C_BUS * m["fleet"]  # RM a day; not in the score yet
+    m["cost_day"] = C_KM * (m["bus_km_day"] + m["empty_km_day"]) + C_BUS * m["fleet"]  # RM a day; not in the score; in key() in price mode
+    if p.rider_value:
+        m["net_day"] = riders * p.rider_value - m["cost_day"]  # RM a day (T-F1 price mode)
     m["over"] = int(over)  # buses the minimum services need beyond the budget
     m["over_vh"], m["over_km"] = over_vh, over_km  # vehicle-hours and bus-km a day they need beyond budget_vh, budget_km
     pen = m["penalties"] = {"fleet": 1 + OVER_BUDGET * over / p.budget} if over else {}
@@ -919,4 +931,17 @@ if __name__ == "__main__":
     # Plan.md T-O1: feasible beats infeasible however many riders; between feasible ones more riders win
     assert key(free) < key(mb) and key(free) < key(evaluate(day, [[0, 1, 2]])) and key(free)[0] == 0
     assert key(evaluate(replace(day, budget=40), [[0, 1, 2, 3]])) < key(free)  # more buses, more riders
+    # T-F1 step 3, price mode (Problem.rider_value): no fleet cap; each bus-km costs C_KM, each rider is worth rider_value a day,
+    # and the step queue buys a shorter headway only while the riders it wins are worth its bus-km. The values show that on the
+    # day toy: RM 1 buys no step (one bus, the minimum service), RM 25 the peak's first steps (two buses), RM 1,000 the peak
+    # down to every 5 min (five buses). 0 is fleet mode, unchanged.
+    pm = {v: evaluate(replace(day, rider_value=v), [[0, 1, 2, 3]]) for v in (1.0, 25.0, 1000.0)}
+    assert evaluate(replace(day, rider_value=0.0), [[0, 1, 2, 3]]) == free
+    assert 1 <= pm[1.0]["fleet"] <= pm[25.0]["fleet"] <= pm[1000.0]["fleet"] and pm[1000.0]["fleet"] > pm[1.0]["fleet"], \
+        {v: x["fleet"] for v, x in pm.items()}
+    assert all(x["net_day"] == x["riders"] * v - x["cost_day"] and x["over"] == 0 for v, x in pm.items())
+    # 20-min buses in the peak and none after it carry fewer riders than the 30-min design but cost far less: net value ranks them first
+    low = evaluate(replace(day, rider_value=1.0), [[0, 1, 2, 3]], fixed=[[20, inf]])
+    assert low["riders"] < pm[1.0]["riders"] and key(low) < key(pm[1.0]), (low["riders"], pm[1.0]["riders"])
+    assert key(pm[25.0])[1] == -pm[25.0]["net_day"] and key(free)[1] == -free["riders"]
     print("ok", {k: round(v, 3) for k, v in m.items() if isinstance(v, float)}, "v3 riders", round(a["riders"]), round(b["riders"]))
