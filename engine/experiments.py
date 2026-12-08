@@ -8,7 +8,7 @@ search effort, result. The commands below leave records too.
                                                      spread comes from, how much its training signal agrees with itself
     python experiments.py bench --methods rl+ga,sample --seeds 10 --seconds 300 [--generations 84] [--maps state,val]
                                                   -> each method from each seed on the maps, a table with intervals
-                                                     (methods: baseline, ga, rl+ga, sample, stage2, lns, ga64, ga64-serial)
+                                                     (methods: baseline, ga, rl+ga, sample, stage2, lns, ga64, ga64-policy, ga64-serial, candidates)
     python experiments.py speed [generations]     -> the GA serial vs on the worker pool (plan.md T-B3): same best
                                                      score every generation, and the speed-up
     python experiments.py sweep [--routes 12,16,20,24,32] [--buses 64,100,200] [--seconds 300]
@@ -243,12 +243,12 @@ def _sample(p, k, lk, seed, seconds, generations=0, t0=None):
                 return curve[-1].pop(), [c[:3] for c in curve], b
 
 
-def _ga(p, k, lk, seed, seconds, generations=0, t0=None, seeds=(), pool=None):
+def _ga(p, k, lk, seed, seconds, generations=0, t0=None, seeds=(), pool=None, propose=None):
     """routes.evolve from `seeds` for `seconds` (or `generations`). -> (routes, curve, generations)"""
     import routes
 
     t0, curve = t0 or time.time(), []
-    for g, scored in enumerate(routes.evolve(p, k, lk, seed=seed, seeds=seeds, pool=pool)):
+    for g, scored in enumerate(routes.evolve(p, k, lk, seed=seed, seeds=seeds, pool=pool, propose=propose)):
         if not curve or scored[0][0] < curve[-1][2]:
             curve.append([round(time.time() - t0, 1), g, scored[0][0]])
         if (g >= generations) if generations else (time.time() - t0 >= seconds):
@@ -284,16 +284,36 @@ def _lns(p, k, lk, seed, seconds, generations=0):
     return [list(r) for r in lk] + search.lns(p, k, start, seconds, lk, seed=seed), [], 0
 
 
-def _ga64(p, k, lk, seed, seconds, generations=0, pooled=True):
+def _proposer(p, k, lk, seed):
+    """T-B4: the policy draws one route given the others (search.lns's pattern: one Graph, encoded once)."""
+    import rl
+    import torch
+
+    net, G = rl._load(), rl.Graph(p, k, lk)
+    gen = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        H = net.encode(G)
+
+    @torch.no_grad()
+    def propose(rs, i):
+        G.locked = [list(r) for r in lk] + [r for j, r in enumerate(rs) if j != i]  # k - 1 routes: the rollout adds one
+        return [int(s) for s in rl.rollout(net, G, 1, gen=gen, H=H)[0][0][-1]]
+
+    return propose
+
+
+def _ga64(p, k, lk, seed, seconds, generations=0, pooled=True, policy=False):
     """_ga from the best of 64 policy samples, on the worker pool (closed after), or on one core with pooled=False;
-    time from after sampling, like _lns."""
+    time from after sampling, like _lns. policy=True: the policy draws the GA's new routes (T-B4)."""
     import routes
     import search
 
     start = search.sample(p, k, n=64, locked=lk, seed=seed)[0][1]
     pl = routes.pool(p, lk) if pooled else None
     try:
-        return _ga(p, k, lk, seed, seconds, generations, seeds=[start], pool=pl)
+        t0 = time.time()  # the policy's Graph counts in the time, as in search.lns
+        propose = _proposer(p, k, lk, seed) if policy else None
+        return _ga(p, k, lk, seed, seconds, generations, t0=t0, seeds=[start], pool=pl, propose=propose)
     finally:
         if pl:
             pl.terminate()
@@ -309,6 +329,8 @@ METHODS = {  # name: f(p, n_routes, locked, seed, seconds, generations) -> (rout
     "ga64": _ga64,      # the GA from the best of 64 samples, on the pool
     # the same on one core: equal compute with lns (T-B2)
     "ga64-serial": lambda p, k, lk, seed, seconds, generations=0: _ga64(p, k, lk, seed, seconds, generations, pooled=False),
+    "candidates": lambda p, k, lk, seed, seconds, generations=0: (__import__("routes").select(p, k, lk, seconds, seed), [], 0),  # T-R2: pool, greedy, swaps
+    "ga64-policy": lambda p, k, lk, seed, seconds, generations=0: _ga64(p, k, lk, seed, seconds, generations, policy=True),  # T-B4
 }
 
 

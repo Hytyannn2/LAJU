@@ -12,7 +12,7 @@ import time
 
 import numpy as np
 
-from sim import evaluate, quickest
+from sim import evaluate, key, quickest
 
 
 def path(pred, i, j):
@@ -62,6 +62,88 @@ def baseline(p, n_routes, locked=()):
     return rs
 
 
+def candidates(p):
+    """Every route a route may run (T-R2): quickest paths between places a route may end (p.rest_end) within min and
+    max_route_min, plus up to 2 detours through one stop each, within max_detour x the quickest drive and max_route_min.
+    Each route once."""
+    D, pred = quickest(p)
+    n = len(p.od)
+    ends = range(n) if p.rest_end is None else [int(i) for i in np.flatnonzero(p.rest_end)]
+    lo, hi, f = p.min_route_min, p.max_route_min or np.inf, p.max_detour or 1.5
+    out, seen = [], set()
+
+    def keep(r):
+        sig = min(tuple(r), tuple(r[::-1]))
+        if p.min_len <= len(r) <= p.max_len and len(set(r)) == len(r) and sig not in seen:
+            seen.add(sig)
+            out.append(r)
+            return True
+        return False
+
+    for u in ends:
+        for v in ends:
+            if u == v or not np.isfinite(D[u, v]) or not lo <= D[u, v] <= hi:
+                continue
+            raw = path(pred, u, v)
+            keep(unturn(p, raw))
+            # ponytail: one via stop only; k-shortest paths if alternatives turn out to matter
+            via = D[u] + D[:, v]
+            ok = (via <= min(f * D[u, v], hi)) & ~np.isin(np.arange(n), raw)  # a detour over max_route_min breaks a rule
+            kept = 0
+            for w in np.argsort(np.where(ok, via, np.inf), kind="stable")[:10]:
+                if ok[w] and keep(unturn(p, path(pred, u, w) + path(pred, w, v)[1:])):
+                    kept += 1
+                    if kept == 2:
+                        break
+    return out
+
+
+def select(p, n_routes, locked=(), seconds=60.0, seed=0, short=50):
+    """T-R2 (plan.md 11.3 step 4): list routes between rest-place stops, add the best of the `short` (50) with the most
+    unmet trips per route-minute, n_routes times, then swap routes while that improves. Building the candidates counts
+    in `seconds`; the greedy part always finishes (shortlist 1 once the time is up)."""
+    end = time.time() + seconds
+    cands = candidates(p)
+    locked = [list(r) for r in locked]
+    net = []
+    mins = np.array([sum(p.time[a, b] for a, b in zip(r, r[1:])) for r in cands])
+
+    def shortlist(rs, n):
+        left = p.od + p.od.T
+        for x in locked + rs:
+            left[np.ix_(x, x)] = 0
+        need = np.array([left[np.ix_(r, r)].sum() for r in cands]) / mins
+        taken = {tuple(r) for r in rs}
+        return [cands[k] for k in np.argsort(-need, kind="stable") if tuple(cands[k]) not in taken][:n]
+
+    def best(rs, i, n):
+        others = [x for j, x in enumerate(rs) if j != i]
+        opts = []
+        for c in shortlist(others, n):
+            routes = others[:i] + [c] + others[i:]
+            opts.append((key(evaluate(p, locked + routes)), routes))
+        return min(opts, key=lambda t: t[0], default=None)
+
+    while len(locked) + len(net) < n_routes:
+        b = best(net, len(net), short if time.time() < end else 1)
+        if b is None:
+            break
+        net = b[1]
+
+    rng = random.Random(seed)
+    now = key(evaluate(p, locked + net))
+    improved = True
+    while improved and time.time() < end:
+        improved = False
+        for i in rng.sample(range(len(net)), len(net)):
+            if time.time() >= end:
+                break
+            b = best(net, i, short)
+            if b and b[0] < now:
+                now, net, improved = b[0], b[1], True
+    return locked + net
+
+
 _P = _LOCKED = None
 
 
@@ -109,10 +191,11 @@ def ga(p, n_routes, locked=(), seconds=20.0, pop=40, seed=0, seeds=(), pool=None
             return [list(r) for r in locked] + scored[0][1]
 
 
-def evolve(p, n_routes, locked=(), pop=40, seed=0, seeds=(), pool=None):
+def evolve(p, n_routes, locked=(), pop=40, seed=0, seeds=(), pool=None, propose=None):
     """Yields the population after every generation, forever: [(score, free routes)], best first.
     Needs at least one route that is not locked. With a pool (routes.pool, same p and locked) children are scored in
-    parallel; results match the serial run for a seed."""
+    parallel; results match the serial run for a seed.
+    `propose(rs, k)` (T-B4): if given, a "new route" mutation takes its route from it instead of `new_route()`; rs = the child's free routes, k = the one replaced."""
     rng = random.Random(seed)
     n = len(p.od)
     locked = [list(r) for r in locked]
@@ -150,7 +233,7 @@ def evolve(p, n_routes, locked=(), pop=40, seed=0, seeds=(), pool=None):
         k = rng.randrange(free)
         r, roll = rs[k], rng.random()
         if roll < 0.2:
-            rs[k] = new_route()
+            rs[k] = propose(rs, k) if propose else new_route()
         elif roll < 0.6 and len(r) < p.max_len:
             if rng.random() < 0.5:
                 r.reverse()
@@ -226,6 +309,15 @@ if __name__ == "__main__":
     gen = evolve(p, 4)
     rest = [next(gen)[0][1] for _ in range(30)][-1]
     assert all(p.rest_end[r[0]] and p.rest_end[r[-1]] for r in rest), rest
+    cs = candidates(p)  # T-R2: routes between places a route may end, each once either way
+    assert cs and valid(p, cs) and all(p.rest_end[r[0]] and p.rest_end[r[-1]] for r in cs), cs
+    assert len({min(tuple(r), tuple(r[::-1])) for r in cs}) == len(cs)
+    s = select(p, 4, lock, seconds=2)
+    assert s[0] == lock[0] and len(s) == 4 and valid(p, s), s
+    calls = []  # T-B4: a proposer's route goes in when the GA draws a new route
+    gen = evolve(p, 4, lock, seed=1, propose=lambda rs, k: calls.append(len(rs)) or [6, 7, 8])
+    last = [next(gen)[0][1] for _ in range(10)][-1]
+    assert calls and set(calls) == {3} and valid(p, lock + last), calls
     import multiprocessing  # T-B3: a pool gives the serial run's result for the same seed
 
     with multiprocessing.Pool(2, initializer=_init, initargs=(p, lock)) as pl:
