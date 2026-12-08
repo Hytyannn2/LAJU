@@ -88,6 +88,7 @@ type Run = {
   total_km: number;
   riders?: number | null;
   covered?: number | null;
+  robust?: { default: number; low: number; high: number } | null;
   trained_s: number;
   training: boolean;
 };
@@ -987,6 +988,29 @@ export default function Designer() {
                 </span>
                 {(r.training || r.trained_s > 0) && (
                   <span className="shrink-0 text-neutral-400">{r.training ? "training…" : `trained ${dur(r.trained_s)}`}</span>
+                )}
+                {r.robust ? (
+                  <span
+                    className="shrink-0 text-neutral-400"
+                    title={`${r.robust.default.toFixed(2)}× the riders of BAS.MY today; worst ${r.robust.low.toFixed(2)}×, best ${r.robust.high.toFixed(2)}× across 27 guesses of how people choose (demand model)`}
+                  >
+                    {r.robust.default.toFixed(2)}× ({r.robust.low.toFixed(2)}–{r.robust.high.toFixed(2)})
+                  </span>
+                ) : (
+                  r.name !== "BAS.MY today" && (
+                    <button
+                      className="text-blue-400 hover:underline disabled:opacity-50"
+                      disabled={!!busy || runs.some((x) => x.training)}
+                      onClick={() =>
+                        run("Checking the range: 27 demand guesses, about 1-3 min…", async () => {
+                          await call(`/engine/runs/${r.id}/robust`, { method: "POST" });
+                          refreshRuns();
+                        })
+                      }
+                    >
+                      Check range
+                    </button>
+                  )
                 )}
                 <button className="text-blue-400 hover:underline" onClick={() => load(r.id)}>
                   Load

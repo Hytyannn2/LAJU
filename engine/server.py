@@ -31,6 +31,7 @@ AI_EVERY_S = 600  # Train adds fresh designs from the deep-RL policy this often:
 app = FastAPI(title="LAJU engine")
 jobs = {}  # run id -> {"thread", "stop", "train", "output", "error"?}: trainings started by this process
 start_lock = threading.Lock()
+_robust_lock = threading.Lock()  # one range check at a time: each takes minutes and moves sim's demand constants
 
 
 class Stop(BaseModel):
@@ -193,6 +194,8 @@ def basmy_live(minutes: float = 5):
 @app.post("/design")
 def design(req: DesignRequest):
     t0, e0 = time.time(), sim.EVALS
+    if _robust_lock.locked():  # a range check has moved sim's demand constants: this design would be scored wrong
+        raise HTTPException(409, "a range check is running, try again in a few minutes")
     if not req.n_routes and req.optimizer != "rl+ga":  # checked before the map is built (k == 0 exactly when n_routes is 0)
         raise HTTPException(422, "n_routes 0 (the AI picks the count) needs rl+ga")
     p, net, k, lk = _problem(req)
@@ -232,13 +235,14 @@ def runs():
     out = []
     for f in sorted(RESULTS.glob("run-*.json"), reverse=True):
         d = json.loads(f.read_text())
-        m = d["output"]["metrics"]
+        m, r = d["output"]["metrics"], d["output"].get("robust")
         out.append({"id": f.stem, "name": d["input"]["name"], "optimizer": d["input"]["optimizer"],
                     "routes": len(d["output"]["routes"]), "stops": len(d["output"]["stops"]),
                     "coverage": d["output"]["coverage"], "trained_s": d.get("train", {}).get("seconds", 0),
                     "training": f.stem in jobs and jobs[f.stem]["thread"].is_alive()}
                    | {k: m[k] for k in ("score", "att", "unserved", "d0", "fleet", "total_km")}
-                   | {k: m.get(k) for k in ("riders", "covered")})  # score v3 runs only
+                   | {k: m.get(k) for k in ("riders", "covered")}  # score v3 runs only
+                   | {"robust": {k: r[k] for k in ("default", "low", "high")} if r else None})
     return out
 
 
@@ -272,6 +276,36 @@ def simulate(rid: str, scale: float = 1.0):
     d["output"]["sumo"] = traffic.simulate(d["output"], scale)
     _save(f, d)
     return d["output"]["sumo"]
+
+
+@app.post("/runs/{rid}/robust")
+def robust_range(rid: str):
+    """The run's gain over BAS.MY today in the 27 demand scenarios (as results/robust-e2.py), saved in the run."""
+    # experiments.scenarios changes sim.THETA / sim.WAIT_WEIGHT while it runs: no training may score at the same time
+    if any(j["thread"].is_alive() for j in jobs.values()):
+        raise HTTPException(409, "pause training first")
+    if not _robust_lock.acquire(blocking=False):
+        raise HTTPException(409, "a range check is already running")
+    try:
+        import exam
+
+        f = _path(rid)
+        d = json.loads(f.read_text())
+        if "timetable" in d:
+            raise HTTPException(422, "BAS.MY today is the base of every scenario")
+        p, net, _, lk = _problem(DesignRequest(**d["input"]))
+        rs = lk + _routes(d, p, net, lk)
+        bp, _, brs, heads, _, _, _ = exam.load("BAS.MY today")
+        out = experiments.scenarios((bp, brs, heads), [(d["input"]["name"] or rid, p, rs)])
+        j = experiments.SCENARIOS.index((sim.THETA, sim.WAIT_WEIGHT, 1.0))
+        g = (np.array(out["riders"][0]) / np.array(out["base_riders"])).round(3).tolist()  # gain over BAS.MY per scenario
+        d["output"]["robust"] = {"default": g[j], "low": min(g), "high": max(g), "riders": out["riders"][0],
+                                 "violation": out["violation"][0], "base_riders": out["base_riders"],
+                                 "scenarios": out["scenarios"], "date": date.today().isoformat(), "score_version": SCORE_VERSION}
+        _save(f, d)
+        return d["output"]["robust"]
+    finally:
+        _robust_lock.release()
 
 
 def _ai(p, net, k, lk, seed):
@@ -385,6 +419,8 @@ def train(rid: str, stops: bool = False):
     """Start or resume training a saved run: the GA re-plans its routes or, with stops, the AI also moves its key stops
     onto better roads (slow: a rebuild per try). It runs until paused, however long that is."""
     with start_lock:
+        if _robust_lock.locked():  # as in design: training would score with a scenario's demand constants
+            raise HTTPException(409, "a range check is running, try again in a few minutes")
         if rid not in jobs or not jobs[rid]["thread"].is_alive():
             f = _path(rid)
             d = json.loads(f.read_text())
