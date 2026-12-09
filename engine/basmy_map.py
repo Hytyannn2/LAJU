@@ -91,10 +91,17 @@ def _trace(xy, K, P, near):
     fits the distance between the dots (so not the other carriageway or a side road). A dot with no such road, on a road
     the map lacks (it ends at Kelantan's border), is drawn as it is, straight from the last, until a dot is within SNAP_M
     of a node again. (points, dots drawn as they are)"""
+    line, raw, _ = _match(xy, K, P, near)
+    return _unspike(line), raw
+
+
+def _match(xy, K, P, near):
+    """_trace's work, plus the matched dots: (points, dots drawn as they are, [(index in xy, road nodes of its hop)]). A
+    hop starts at the node of the matched dot before it, so consecutive hops join; a one-node hop starts a trace."""
     import numpy as np
     from scipy.sparse.csgraph import dijkstra
 
-    line, at, last, raw = [], None, xy[0], 0
+    line, at, last, raw, matched = [], None, xy[0], 0, []
     for k, p in enumerate(xy):
         gone = math.dist(p, last)
         if k and gone < JITTER_M:
@@ -114,13 +121,14 @@ def _trace(xy, K, P, near):
                     hop.append(int(pred[hop[-1]]))
                 hop.reverse()
         if hop:
+            matched.append((k, hop))
             line += [tuple(P[x]) for x in hop]
             at = hop[-1]
         else:
             line.append(tuple(p))
             at, raw = None, raw + 1
         last = p
-    return _unspike(line), raw
+    return line, raw, matched
 
 
 def _roads():
