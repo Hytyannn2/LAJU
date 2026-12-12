@@ -34,7 +34,7 @@ def sample(p, n_routes, n=64, seconds=None, locked=(), seed=0, k=16, net=None):
 
 
 @torch.no_grad()
-def lns(p, n_routes, start, seconds, locked=(), seed=0, k=16, net=None, log=None, counts=None):
+def lns(p, n_routes, start, seconds, locked=(), seed=0, k=16, net=None, counts=None):
     """Destroy and repair (plan.md T-B2): drop 1-3 free routes (half the time the least-used per bus), let the policy redraw
     them around the rest, keep the best repair if it beats the incumbent. counts=(lo, hi) (totals): a move may also add or
     drop a route within them. Returns the incumbent's free routes."""
@@ -74,10 +74,7 @@ def lns(p, n_routes, start, seconds, locked=(), seed=0, k=16, net=None, log=None
         G.locked = locked + kept
         cand = min(((sim.key(m), rs, m) for rs in rl.rollout(net, G, 1 if t == len(kept) else k, gen=gen, H=H)[0]
                     for m in [sim.evaluate(p, rs)]), key=lambda c: c[0])
-        won = cand[0] < best
-        if log:
-            log(q, sorted(drop), cand[0], won)
-        if won:
+        if cand[0] < best:
             best, free, best_m = cand[0], cand[1][len(locked):], cand[2]
     return free
 
@@ -92,8 +89,6 @@ def design(p, n_routes, locked=(), seconds=300.0, seed=0, free=FREE):
         counts = None
     else:
         cs = [c for c in range(free[0], free[1] + 1, 4) if c > len(locked)]
-        if not cs:
-            return [list(r) for r in locked]
         pool = sum((sample(p, c, n=64 // len(cs) + 1, seconds=seconds / 4 / len(cs), locked=locked, seed=seed) for c in cs), [])
         res, counts = sorted(pool, key=lambda c: c[0]), free
     if not res:

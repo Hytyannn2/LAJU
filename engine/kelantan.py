@@ -36,7 +36,7 @@ from scipy.sparse.csgraph import connected_components, dijkstra
 from scipy.spatial import cKDTree
 
 import routes
-from sim import DWELL_MIN, HEADWAYS, SCORE_VERSION, Problem, evaluate
+from sim import DWELL_MIN, HEADWAYS, Problem, evaluate
 
 CACHE = Path(__file__).resolve().parent / "cache"
 BOX = (101.2, 4.4, 102.8, 6.4)  # lng/lat box around Kelantan
@@ -44,12 +44,18 @@ BOX = (101.2, 4.4, 102.8, 6.4)  # lng/lat box around Kelantan
 # OSM road class -> (typical bus speed km/h, may a bus stop here to drop off / pick up?).
 # Expressways and ramps: buses drive on them but never stop. Small roads (residential, unclassified, service, track)
 # are left out entirely: too narrow for a 12 m bus. Calibration knob: add "unclassified": (30, True) for rural feeders.
+# Speeds since 2026-12-12 (owner; score v4.2): BAS.MY's observed median km/h weighted by metres over 36 days of GPS,
+# 2026-10-31 to 2026-12-10 (speeds.py, results/speeds/table.txt). With sim.DWELL_MIN 24 s, 12 and 13 of the 16 routes
+# (out, back) run within 10% of the timetable on their traced lines (plan.md G4: 13; the old guesses 60/35/45/30/40/30/35/25
+# with 30 s: 10 and 10), all of them a little fast: the small roads are not timed (results/speeds-route-minutes.py). With
+# the small roads timed at their observed speed it is 15 and 14, and 21 of 32 within 10% of the real GPS trip, against 17
+# (results/dwell_fair.py and .txt). Motorways: no Kelantan GPS, guesses kept.
 ROADS = {
     "motorway": (80, False), "motorway_link": (40, False),
-    "trunk": (60, True), "trunk_link": (35, False),
-    "primary": (45, True), "primary_link": (30, False),
-    "secondary": (40, True), "secondary_link": (30, False),
-    "tertiary": (35, True), "tertiary_link": (25, False),
+    "trunk": (57.3, True), "trunk_link": (51.1, False),
+    "primary": (52.0, True), "primary_link": (35.7, False),
+    "secondary": (45.8, True), "secondary_link": (26.9, False),
+    "tertiary": (43.4, True), "tertiary_link": (24.4, False),
 }
 JUNCTION_M = 30    # stops stay this far from junctions, roundabouts, bridges, tunnels and ramps
 WALK_M = 500       # people within this distance of a stop count as covered
@@ -289,7 +295,7 @@ def roads():
         oneway = np.array([t.get("oneway", "") for t in tags])
         roundabout = np.array([t.get("junction") in ("roundabout", "circular") for t in tags])
         fwd_only = np.isin(oneway, ["yes", "true", "1"]) | roundabout | (np.isin(hw, ["motorway", "motorway_link"]) & (oneway != "no"))
-        f_, b_ = oneway[w] != "-1", ~fwd_only[w]
+        f_, b_ = oneway[w] != "-1", ~fwd_only[w] | (oneway[w] == "-1")
         u, v, w = np.r_[u[f_], v[b_]], np.r_[v[f_], u[b_]], np.r_[w[f_], w[b_]]
         # Keep the largest strongly connected part: a bus must be able to get back.
         N = len(key)
@@ -335,6 +341,13 @@ def _district(name):
     return " ".join(x for x in words if x not in ("jajahan", "daerah", "kecil", "district"))
 
 
+def _district_keys(d, lng, lat, fill=""):
+    """Each point's district key (d: districts with "key"), `fill` outside them."""
+    pts = gpd.GeoDataFrame(geometry=gpd.points_from_xy(lng, lat), crs=d.crs)
+    j = gpd.sjoin(pts, d[["key", "geometry"]], predicate="within", how="left")
+    return j[~j.index.duplicated()]["key"].fillna(fill).to_numpy()
+
+
 def _dosm(lat, lng, pop):
     """Scale hexagons so each district matches DOSM's latest estimate, then the state total (districts OSM lacks)."""
     with urllib.request.urlopen(DOSM) as r:
@@ -345,9 +358,7 @@ def _dosm(lat, lng, pop):
     d = _osm("multipolygons", "boundary = 'administrative' AND admin_level = '6'")
     d = d.assign(key=d["name"].map(_district))
     d = d[d["key"].isin(dosm)]
-    pts = gpd.GeoDataFrame(geometry=gpd.points_from_xy(lng, lat), crs=d.crs)
-    j = gpd.sjoin(pts, d[["key", "geometry"]], predicate="within", how="left")
-    key = j[~j.index.duplicated()]["key"].fillna("").to_numpy()
+    key = _district_keys(d, lng, lat)
     out = pop.copy()
     for k in set(key) - {""}:
         out[key == k] *= dosm[k] / pop[key == k].sum()
@@ -430,10 +441,7 @@ def places():
         for name, (lat, lng, _) in ECRL.items():
             v = ok[cKDTree(R["P"][ok]).query(_m([lat], [lng]))[1][0]]
             rows.append({"lat": float(R["lat"][v]), "lng": float(R["lng"][v]), "kind": "rail", "name": name, "m2": 0})
-    d = districts()
-    pts = gpd.GeoDataFrame(geometry=gpd.points_from_xy([x["lng"] for x in rows], [x["lat"] for x in rows]), crs=d.crs)
-    j = gpd.sjoin(pts, d, predicate="within", how="left")
-    key = j[~j.index.duplicated()]["key"].fillna("").to_numpy()
+    key = _district_keys(districts(), [x["lng"] for x in rows], [x["lat"] for x in rows])
     num, count = district_numbers(), Counter(zip(key, (x["kind"] for x in rows)))
     for k, x in zip(key, rows):
         x["trips"] = float(PLACES.get(x["kind"], 0))
@@ -655,10 +663,7 @@ def demand():
     kind = np.array([KINDS.get(x["kind"]) for x in pl], object)
     jP, jn = jobs()
     jz = cKDTree(zP).query(jP)[1]
-    d = districts()
-    lng, lat = zP[:, 0] / 110_800, zP[:, 1] / 110_570  # _m backwards
-    j = gpd.sjoin(gpd.GeoDataFrame(geometry=gpd.points_from_xy(lng, lat), crs=d.crs), d, predicate="within", how="left")
-    key = j[~j.index.duplicated()]["key"].fillna("").to_numpy()
+    key = _district_keys(districts(), zP[:, 0] / 110_800, zP[:, 1] / 110_570)  # _m backwards
     pupils = district_numbers()["pupils"]
     share = {k: pupils[k] / zpop[key == k].sum() for k in set(key) if k in pupils}
     avg = sum(pupils.values()) / zpop.sum()
@@ -776,8 +781,7 @@ def build(bbox, n_stops=60, forced=(), locked=(), headways=HEADWAYS, max_buses=0
     if ECRL_ON:  # a key stop at each station in view, so a route can go there (whether one does is the AI's call):
         # homes and places alone put the nearest key stop 1.7 and 2.4 km off
         pick = np.r_[pick, cand[tree.query(plP[np.array([x["name"] in ECRL for x in pl], bool)])[1]]]
-    first = np.sort(np.unique(pick, return_index=True)[1])
-    nodes = pick[first]
+    nodes = pick[np.sort(np.unique(pick, return_index=True)[1])]
     K, N = len(nodes), len(R["lat"])
     zone_of = np.full(N, -1)
     zone_of[nodes] = np.arange(K)
@@ -921,8 +925,7 @@ def build(bbox, n_stops=60, forced=(), locked=(), headways=HEADWAYS, max_buses=0
                 od_captive=cap.sum(0), asc=_asc(), budget=max_buses or BUSES, cover_cells=cover_cells,
                 cover_pop=np.array(list(cells.values())), cover_links=np.array(links, int).reshape(-1, 2),
                 cover_weight=COVER_WEIGHT, min_cover=MIN_COVER * float(bpop.sum()), period_h=tuple(b - a for _, a, b in PERIODS), od_k=od, captive_k=cap,
-                hubs=at(HUB_KINDS), rail=at(("rail",)), rest_min=rest_min[nodes], rest_end=rest_end, depot_km=depot_km[nodes],
-                version=SCORE_VERSION)
+                hubs=at(HUB_KINDS), rail=at(("rail",)), rest_min=rest_min[nodes], rest_end=rest_end, depot_km=depot_km[nodes])
     p.budget_vh, p.budget_km, p.must_run = float(budget_vh), float(budget_km), tuple(must_run)
     road = np.where(np.isfinite(T), T, routes.quickest(p)[0])  # T stops at 120 min; beyond, the bus's own quickest
     p.drive = CAR_FACTOR * road + 2 * DRIVE_ACCESS_MIN
@@ -1048,8 +1051,6 @@ def improve_stops(make, spots, rs, n_routes, stop=lambda: False, seconds=10.0, t
         zone, burden = catchments()
         pos = {int(v): z for z, v in enumerate(net["nodes"])}
         for v in sorted((v for v in spots if v in pos), key=lambda v: -burden[pos[v]]):  # each AI stop once per pass
-            if v not in spots:
-                continue
             i, z = spots.index(v), int(np.flatnonzero(net["nodes"] == v)[0])
             mine, used = zone == z, set(int(x) for x in net["nodes"])
             dd, oo = tree.query(R["P"][v], k=40, distance_upper_bound=1000)

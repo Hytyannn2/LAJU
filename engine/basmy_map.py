@@ -169,7 +169,7 @@ def drive(data):
     for f in sorted(GPS.glob("*.csv")):
         with open(f, newline="") as h:
             for r in csv.DictReader(h):
-                if r["trip"]:
+                if r["trip"] and r["time"].startswith(f.stem):  # not a stale dot from the day before (as speeds.build)
                     logged["_".join(r["trip"].split("_")[:2])][f.stem, r["bus"], r["trip"]].append(r)
     for way in (w for r in data for w in r["ways"]):
         stops, best = kelantan._m(*np.array([s[1:] for s in way["stops"]]).T), (False, 0, 0, None)

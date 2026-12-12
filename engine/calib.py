@@ -14,8 +14,6 @@ import time
 from datetime import date
 from pathlib import Path
 
-import numpy as np
-
 import sim
 
 HERE = Path(__file__).resolve().parent
@@ -56,7 +54,7 @@ def asc(target=TARGET):
     p, net, rs, heads, _, _, _ = exam.load("BAS.MY today")
     a, m = fit(p, rs, heads, target)
     d = {"asc": a, "target": target, "boardings": m["boardings"], "riders": m["riders"],
-         "vh_day": m.get("vh_day", float(np.dot(m["fleet_k"], p.period_h))), "bus_km_day": m["bus_km_day"],
+         "vh_day": m["vh_day"], "bus_km_day": m["bus_km_day"],
          "key_stops": len(p.od), "score_version": sim.SCORE_VERSION, "date": date.today().isoformat()}
     server._save(CALIBRATION, d)
     return a

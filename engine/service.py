@@ -35,7 +35,6 @@ EARLY, LATE = -1, 5  # on time: from 1 min early to 5 min late (our choice; the 
 TOGETHER_MIN = 3     # a bus this soon behind the one ahead, same route and direction, half way along: arriving together
 BEFORE_MIN, AFTER_MIN = 20, 90  # a timetabled trip is looked for from this long before its start to this long after its end
 NO_ID_MIN = 10       # a bus with no trip number counts for a trip if it left this near the timetabled start
-STATES = ("run", "partly", "not moving", "not seen")
 
 
 def seconds(t):
@@ -103,7 +102,7 @@ def crossing(t, along, d):
 
 
 def judge(line, t, pts):
-    """One bus's positions on one trip -> dict: state (STATES but "not seen"), departed / arrived (seconds after
+    """One bus's positions on one trip -> dict: state ("run", "partly" or "not moving"), departed / arrived (seconds after
     midnight, or None), mid (past half way), along."""
     along = line.follow(t, pts)
     a = along[~np.isnan(along)]
@@ -383,14 +382,12 @@ def show(date, trip):
     sched = trips.get(trip)
     line = Line(sched[0] if sched else ways[trip.rsplit("_", 2)[0]][2])
     t, pts = window(*seen[trip], sched) if trip in seen else ([], [])
+    if sched:
+        print(f"timetable: leaves {clock(sched[1][0])}, ends {clock(sched[1][-1])}")
     if not t:
-        if sched:
-            print(f"timetable: leaves {clock(sched[1][0])}, ends {clock(sched[1][-1])}")
         print(f"{trip}: not in the log near its time on {date}")
         return
     j = judge(line, t, pts)
-    if sched:
-        print(f"timetable: leaves {clock(sched[1][0])}, ends {clock(sched[1][-1])}")
     print(f"route {line.length / 1000:.1f} km, state {j['state']}, departed {clock(j['departed'])}, "
           f"arrived {clock(j['arrived'])}")
     first, last = line.xy[0], line.xy[-1]
