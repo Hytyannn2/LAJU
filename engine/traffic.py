@@ -19,7 +19,7 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components, dijkstra
 
 import kelantan
-from sim import PEAK_SHARE
+from sim import PEAK_SHARE, evaluate
 
 BIN = Path(sumo.__file__).parent / "bin"
 CARS_PER_TRIP = 2.0  # background cars per bus-able trip in the trip matrix: uncalibrated, scale it in the UI
@@ -40,12 +40,11 @@ def _net(bbox):
         R = kelantan.roads()
         s, w, n, e = bbox
         inside = (R["lat"] >= s) & (R["lat"] <= n) & (R["lng"] >= w) & (R["lng"] <= e)
-        k = np.flatnonzero(inside[R["u"]] & inside[R["v"]])
         # Clipping cuts off one-way stubs; keep the part every car can drive in and out of.
         lab = connected_components(R["G"][inside][:, inside], connection="strong")[1]
         part = np.zeros(len(inside), bool)
         part[np.flatnonzero(inside)[lab == np.bincount(lab).argmax()]] = True
-        k = k[part[R["u"][k]] & part[R["v"][k]]]
+        k = np.flatnonzero(part[R["u"]] & part[R["v"]])
         nodes = np.unique(np.r_[R["u"][k], R["v"][k]])
         (folder / "plain.nod.xml").write_text("<nodes>" + "".join(
             f'<node id="n{i}" x="{R["lng"][i]:.7f}" y="{R["lat"][i]:.7f}"/>' for i in nodes) + "</nodes>")
@@ -109,7 +108,7 @@ def simulate(out, scale=1.0, seconds=3600, seed=42):
                     continue
                 if route and edge not in route[-1].getOutgoing():
                     gap = net.getShortestPath(route[-1], edge, vClass="bus")[0]
-                    route += (gap or [None])[1:-1]
+                    route += gap[1:-1] if gap else [None]
                 route.append(edge)
             if len(route) < 2 or None in route:
                 continue
@@ -182,9 +181,7 @@ def simulate(out, scale=1.0, seconds=3600, seed=42):
 
 
 if __name__ == "__main__":
-    import kelantan
     import routes
-    from sim import evaluate
 
     p, net = kelantan.build((6.08, 102.2, 6.16, 102.3), n_stops=12)
     rs = routes.baseline(p, 3)

@@ -333,11 +333,12 @@ def _weights(w):
     return w
 
 
-def _load():
-    if not MODEL.exists():
-        raise FileNotFoundError(f"no trained policy at {MODEL}; run: python rl.py")
+def _load(f=None):
+    f = Path(f or MODEL)
+    if not f.exists():
+        raise FileNotFoundError(f"no trained policy at {f}; run: python rl.py")
     net = Net()
-    net.load_state_dict(_weights(torch.load(MODEL)))
+    net.load_state_dict(_weights(torch.load(f)))
     return net.eval()
 
 
@@ -450,20 +451,12 @@ def changes(a, b):
     return "; ".join(out + (["routes: " + ", ".join(mix)] if mix else [])) or "same kind of designs, slightly better"
 
 
-def _saved(name):
-    """The input of the newest saved run of that name, or None."""
-    import server
-
-    return next((x for x in (json.loads(f.read_text())["input"] for f in sorted(server.RESULTS.glob("run-*.json"), reverse=True))
-                 if x["name"] == name), None)
-
-
 def target():
     """The request of the map v2 is judged on: TARGET's key stops, routes and buses."""
     import server
 
-    d = _saved(TARGET)
-    return server.DesignRequest(**d) if d else server.DesignRequest(bbox=server.KELANTAN, n_stops=150, n_routes=16, max_buses=64)
+    d = server._run_named(TARGET)
+    return server.DesignRequest(**d["input"]) if d else server.DesignRequest(bbox=server.KELANTAN, n_stops=150, n_routes=16, max_buses=64)
 
 
 def final(buses=64, seconds=300):
@@ -508,6 +501,16 @@ def _write(f, d):
         pass
 
 
+def _swap(tmp, f):
+    """tmp replaces f in one step, so nothing ever loads half a file; Windows refuses while OneDrive or the engine reads
+    it: up to 10 tries."""
+    for _ in range(10):
+        try:
+            return tmp.replace(f)
+        except PermissionError:
+            time.sleep(0.3)
+
+
 def cities_file(regime="free"):
     """The Kelantan training maps of today's score version (plan.md T-A6): built when missing, never mixed with maps
     pickled under older rules (each set is ~840 MB; older ones stay until the planner deletes them). Maps with the ECRL
@@ -522,12 +525,7 @@ def _checkpoint(net, s):
     CHECKPOINTS.mkdir(parents=True, exist_ok=True)
     f = CHECKPOINTS / f"route_gnn-{time.strftime('%Y%m%d')}-{round(s / 60)}min.pt"
     torch.save(net.state_dict(), f.with_suffix(".part"))
-    for attempt in range(10):  # one step: never half a file; Windows refuses while OneDrive reads it
-        try:
-            f.with_suffix(".part").replace(f)
-            break
-        except PermissionError:
-            time.sleep(0.3)
+    _swap(f.with_suffix(".part"), f)  # one step: never half a file; Windows refuses while OneDrive reads it
     for old in sorted(CHECKPOINTS.glob("route_gnn-*.pt"), key=lambda x: x.stat().st_mtime)[:-KEEP_CHECKPOINTS]:
         old.unlink(missing_ok=True)
     print(f"        checkpoint {f}", flush=True)
@@ -692,12 +690,7 @@ def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None,
                     best, seen, replaced = v, look, replaced + 1
                     out.parent.mkdir(exist_ok=True)
                     torch.save(snap.state_dict(), out.with_suffix(".part"))
-                    for attempt in range(10):  # one step, so the engine never loads half a file; Windows refuses while it reads
-                        try:
-                            out.with_suffix(".part").replace(out)
-                            break
-                        except PermissionError:
-                            time.sleep(0.3)
+                    _swap(out.with_suffix(".part"), out)  # one step, so the engine never loads half a file; Windows refuses while it reads
                 log.update(running=live, updates=steps.value, seconds=round(s), last=round(v, 4), updated=time.time())
                 _write(out.with_suffix(".json"), log)
             time.sleep(LIVE_S if live else 0)

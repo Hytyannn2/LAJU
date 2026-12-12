@@ -33,17 +33,21 @@ from scipy.optimize import linear_sum_assignment
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 
-SCORE_VERSION = "v4.1"  # how evaluate() scores (plan.md T-A6). Any change to the score bumps it and stores the new GOLDEN
+SCORE_VERSION = "v4.2"  # how evaluate() scores (plan.md T-A6). Any change to the score bumps it and stores the new GOLDEN
 # (the self-check fails until then): results, records and training maps of different versions are never mixed.
 # v4.0 2026-11-08: riders only, coverage a floor (COVER_SHORT). v4.1 2026-11-14 (plan.md stage 1): BUS_ASC refitted to
 # today's graph (calib.py), express links stop again to meet the coverage floor (_floor), vehicle-hour and bus-km budgets
 # and a night a route may skip (Problem.budget_vh, budget_km, must_run; kelantan.MUST_RUN), m["violation"] and key()
+# v4.2 2026-12-12 (T-D1): road speeds are BAS.MY's observed medians (kelantan.ROADS) and a stop costs 24 s (DWELL_MIN), from
+# 36 days of GPS; roads.npz, zones.npz and calibration.json rebuilt. The toy keeps v4.1's value: its links hold 10 min of dwell at any DWELL_MIN
 GOLDEN = 182.9223213967183  # the golden toy's scores (self-check) under SCORE_VERSION; v4.0's toy: 52.435668351630376
 EVALS = 0  # evaluate() calls in this process: experiment records count the search effort (plan.md T-A1)
 PEAK_SHARE = 0.1  # share of daily trips in the busiest hour
 LAYOVER_MIN = 10  # turnaround time per round trip
 UTURN_MIN = 10    # a bus cannot U-turn mid-road: time to find a roundabout and come back (calibration knob)
-DWELL_MIN = 0.5   # time lost per intermediate stop (Problem.time includes it; express links skip it)
+DWELL_MIN = 0.4   # time lost per intermediate stop (Problem.time includes it; express links skip it). 24 s: the median over
+# BAS.MY's 32 route-directions of (GPS trip minutes - minutes at kelantan.ROADS speeds) / stops between (results/dwell.py
+# method, 2026-12-12). It holds the slowing at stops and the jams the median speed leaves out. Was a 30 s guess until v4.2
 CROOKED_MIN = 600  # each minute a route runs beyond Problem.max_detour x its quickest drive adds 1/600 to the score:
                   # as strong as the averaged rule was on 8-route designs (1/480), now for any number of routes
 # Score v3 (brain v2 Phase 2, 2026-10-29), when a Problem has `drive`: riders choose, and the score counts them.
@@ -141,7 +145,6 @@ class Problem:
     rest_end: np.ndarray | None = None    # (n,) bool: near enough such a place for a route to end here
     depot_km: np.ndarray | None = None    # (n,) km from the nearest depot to each stop, and back
     keep: tuple = ()                      # routes of the master network being improved: changing one costs (KEEP)
-    version: str = ""                     # SCORE_VERSION it was built for (kelantan.build): training maps are cached by it
 
 
 def quickest(p):
@@ -243,11 +246,7 @@ def evaluate(p, routes, detail=False, fixed=None):
             pax_min -= float(np.dot(q, skip))  # its riders no longer stop at the skipped stops
     walk = 0.0
     if p.walk is not None:
-        stopping = np.zeros((n, n), bool)  # links where a bus stops at the stops between the key stops
-        for r, e in zip(routes, express):
-            for (a, b), x in zip(zip(r, r[1:]), e):
-                stopping[a, b] = stopping[b, a] = stopping[a, b] or not x
-        walk = float(ends @ (p.walk - (p.walk_save * stopping).sum(1)))
+        walk = float(ends @ (p.walk - (p.walk_save * _stopping(n, routes, express)).sum(1)))
         pax_min += walk
         m["walk"] = walk / served if served else 0.0
     if p.headways:  # buses per hour: the planner's minimum, what the busiest hour needs, or what waiting riders are worth
@@ -377,7 +376,7 @@ def _choose(p, T, reach, wz):
     return tuple(1 / (1 + np.exp(np.minimum(THETA * g, 700))) for g in (gap, gap - LIFT_MIN))
 
 
-def _share(budget, cycle, rate, floor, hours=None, km=None, vh_max=0.0, km_max=0.0, must_run=(), value=0.0):
+def _share(budget, cycle, rate, floor, hours, km, vh_max=0.0, km_max=0.0, must_run=(), value=0.0):
     """Clock-face headways (CLOCK) per route and period of the day for a budget of buses. Each route starts at the
     longest one within its floor (floor (routes, periods): the longest headway allowed, the minimum service or less so
     that no bus is over-full); then the step to the next shorter headway that saves most waiting per extra bus goes first
@@ -399,8 +398,7 @@ def _share(budget, cycle, rate, floor, hours=None, km=None, vh_max=0.0, km_max=0
     nr, nk = rate.shape
     start = np.maximum(np.searchsorted(CLOCK, floor + 1e-9, side="right") - 1, 0)
     need = lambda r, i: max(1, math.ceil(cycle[r] / CLOCK[i] - 1e-9))
-    hours = np.ones(nk) if hours is None else np.asarray(hours, float)
-    km = np.zeros(nr) if km is None else np.asarray(km, float)
+    hours, km = np.asarray(hours, float), np.asarray(km, float)
     day_km = lambda r, k, i: 2 * km[r] * hours[k] * 60 / CLOCK[i]  # route r's bus-km in period k at headway CLOCK[i]
     on = np.ones((nr, nk), bool)
     nb = np.array([[need(r, start[r, k]) for k in range(nk)] for r in range(nr)], int).reshape(nr, nk)  # at the floors
@@ -507,25 +505,21 @@ def _v3(p, routes, cats, floor_h, route_km, fixed=None, detail=False):
 
     def ride(heads, ks):
         """Periods ks at the same headways: (T, reach, walk per trip end, bus trips (len(ks), n, n), paths, trips that
-        chose the bus before the limit on changes, links where a bus stops between the key stops)."""
+        chose the bus before the limit on changes)."""
         if tuple(heads) not in paths_at:
             paths_at[tuple(heads)] = _assign(p, routes, heads, WAIT_WEIGHT, hubs)
         T, P = paths_at[tuple(heads)]
-        stopping = np.zeros((n, n), bool)
-        for r, e in zip(routes, express):
-            for (a, b), x in zip(zip(r, r[1:]), e):
-                stopping[a, b] = stopping[b, a] = stopping[a, b] or not x
-        wz = np.zeros(n) if p.walk is None else p.walk - (p.walk_save * stopping).sum(1)  # minutes per trip end
+        wz = np.zeros(n) if p.walk is None else p.walk - (p.walk_save * _stopping(n, routes, express)).sum(1)  # minutes per trip end
         reach = np.isfinite(T)
         own, lift = _choose(p, T, reach, wz)
         cap = 0.0 if cap_k is None else cap_k[ks]
         R = (od_k[ks] - cap) * own + cap * lift
         chose = float(R.sum())
         paths = _transfers_and_loads(p, routes, P, reach, chose or 1.0, R)  # drops trips over max_transfers
-        return T, reach, wz, np.where(reach, R, 0.0), paths, chose, stopping
+        return T, reach, wz, np.where(reach, R, 0.0), paths, chose
 
     if fixed is None:  # round 1: the minimum service
-        _, _, _, R, paths, _, _ = ride([_clock(h) for h in floor_h], range(len(hours)))
+        _, _, _, R, paths, _ = ride([_clock(h) for h in floor_h], range(len(hours)))
         if p.mids is not None:
             express = _express(p, routes, cats, paths["riders"], R.sum((0, 1)) + R.sum((0, 2)))
             if p.min_cover and p.cover_pop is not None:
@@ -554,7 +548,7 @@ def _v3(p, routes, cats, floor_h, route_km, fixed=None, detail=False):
     by_changes = np.zeros(3)
     pairs = np.zeros((nr, n, n)) if detail else None  # trips each route carries direct, by key-stop pair
     for hk, ks in groups.items():
-        T, reach, wz, R, paths, c, stopping = ride(list(hk), ks)
+        T, reach, wz, R, paths, c = ride(list(hk), ks)
         riders, chose = riders + float(R.sum()), chose + c
         by_changes += c * np.array([paths["d0"], paths["d1"], paths["d2"]])
         direct, change = direct + paths["direct"], change + paths["change"]
@@ -610,17 +604,24 @@ def _v3(p, routes, cats, floor_h, route_km, fixed=None, detail=False):
     return m
 
 
+def _stopping(n, routes, express):
+    """(n, n) bool: links where a bus stops at the stops between the key stops (express: per route, per link, skips them)."""
+    s = np.zeros((n, n), bool)
+    for r, e in zip(routes, express):
+        for (a, b), x in zip(zip(r, r[1:]), e):
+            if not x:
+                s[a, b] = s[b, a] = True
+    return s
+
+
 def _near(p, routes, express):
     """People with a stop a bus serves near home (p.cover_cells): a key stop of a route, or a stop along a link where a
     bus stops (express: per route, per link, skips them)."""
     if p.cover_pop is None:
         return 0.0
     n = len(p.od)
-    on, stopping = np.zeros(n, bool), np.zeros((n, n), bool)
+    on, stopping = np.zeros(n, bool), _stopping(n, routes, express)
     on[[s for r in routes for s in r]] = True
-    for r, e in zip(routes, express):
-        for (a, b), x in zip(zip(r, r[1:]), e):
-            stopping[a, b] = stopping[b, a] = stopping[a, b] or not x
     return float(p.cover_pop @ (p.cover_cells @ np.r_[on, stopping[p.cover_links[:, 0], p.cover_links[:, 1]]] > 0))
 
 
@@ -891,13 +892,13 @@ if __name__ == "__main__":
     # Golden test (plan.md T-A6): one toy every rule of the score touches: periods, riders with and without a vehicle,
     # express links and the walks they cost, the coverage floor, buses over budget, short routes, ends away from a rest
     # place, the time cap, a hub. Any change to how evaluate() scores moves this number: bump SCORE_VERSION, set GOLDEN.
-    t6 = np.full((6, 6), inf)
+    t6, n6 = np.full((6, 6), inf), round(10 / DWELL_MIN)  # stops between key stops: 10 min of dwell whatever DWELL_MIN is
     for i6 in range(5):
-        t6[i6, i6 + 1] = t6[i6 + 1, i6] = 8 + DWELL_MIN * 20  # 9 km links with 20 stops between the key stops
+        t6[i6, i6 + 1] = t6[i6 + 1, i6] = 8 + DWELL_MIN * n6  # 9 km links, n6 stops between the key stops (20 at 30 s)
     od6 = (np.ones((6, 6)) - np.eye(6)) * 40
     od6[0, 5] = od6[5, 0] = 600  # the line's two ends: an inter-town trip worth running express
     gold = Problem(time=t6, od=od6, xy=np.zeros((6, 2)), km=np.where(np.isfinite(t6), 9.0, inf), max_len=15,
-                   headways=HEADWAYS, mids=np.where(np.isfinite(t6), 20, 0), walk=np.full(6, 10.0),
+                   headways=HEADWAYS, mids=np.where(np.isfinite(t6), n6, 0), walk=np.full(6, 10.0),
                    walk_save=np.where(np.isfinite(t6), 6.0, 0), walk_weight=2.0, transfer_min=10, max_transfers=2,
                    drive=0.8 * quickest(Problem(time=t6, od=od6, xy=np.zeros((6, 2))))[0] + 4, od_captive=od6 * 0.2,
                    asc=20.0, budget=3, period_h=(4, 14), od_k=np.stack([od6 * 0.6, od6 * 0.4]),

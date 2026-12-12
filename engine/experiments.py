@@ -132,23 +132,11 @@ def _state(name=None):
     import rl
     import server
 
-    d = rl._saved(name) if name else None
+    d = server._run_named(name) if name else None
     if name and d is None:
         raise SystemExit(f"no saved run named {name!r}")
-    p, _, k, lk = server._problem(server.DesignRequest(**d) if d else rl.target())
+    p, _, k, lk = server._problem(server.DesignRequest(**d["input"]) if d else rl.target())
     return p, k, lk
-
-
-def _policy(weights=None):
-    import torch
-
-    import rl
-
-    if weights is None:
-        return rl._load()
-    net = rl.Net()
-    net.load_state_dict(rl._weights(torch.load(weights)))
-    return net.eval()
 
 
 def health(name=None, weights=None, n=512, grads=6):
@@ -165,7 +153,7 @@ def health(name=None, weights=None, n=512, grads=6):
 
     t0, e0 = time.time(), sim.EVALS
     p, k, lk = _state(name)
-    net, G = _policy(weights), rl.Graph(p, k, lk)
+    net, G = rl._load(weights), rl.Graph(p, k, lk)
     sets, ent, top, allowed = [], [], [], []
     with torch.no_grad():
         H = net.encode(G)
@@ -204,17 +192,17 @@ def health(name=None, weights=None, n=512, grads=6):
                        for N in (8, 64, 256)},
            "penalties_of_best": ms[best]["penalties"], "riders_of_best": ms[best]["riders"],
            "grad_cos": float(np.mean(cos)), "grad_cos_range": [min(cos), max(cos)], "grad_norm": float(np.mean(norms))}
-    if hasattr(sim, "key"):  # plan.md T-O1: how the feasibility-first order agrees with the score's
-        from scipy.stats import spearmanr
+    # plan.md T-O1: how the feasibility-first order agrees with the score's
+    from scipy.stats import spearmanr
 
-        order = sorted(range(len(ms)), key=lambda i: sim.key(ms[i]))
-        rank = np.empty(len(ms))
-        rank[order] = np.arange(len(ms))
-        top_key = ms[order[0]]
-        out |= {"feasible": float(np.mean([m["violation"] == 0 for m in ms])),
-                "key_vs_score_spearman": float(spearmanr(rank, score).statistic),
-                "best_by_key": {"score": top_key["score"], "riders": top_key["riders"], "violation": top_key["violation"],
-                                "violations": top_key["violations"]}}
+    order = sorted(range(len(ms)), key=lambda i: sim.key(ms[i]))
+    rank = np.empty(len(ms))
+    rank[order] = np.arange(len(ms))
+    top_key = ms[order[0]]
+    out |= {"feasible": float(np.mean([m["violation"] == 0 for m in ms])),
+            "key_vs_score_spearman": float(spearmanr(rank, score).statistic),
+            "best_by_key": {"score": top_key["score"], "riders": top_key["riders"], "violation": top_key["violation"],
+                            "violations": top_key["violations"]}}
     record("health", {"name": name, "weights": weights, "n": n, "grads": grads}, out,
            seeds={"samples": list(range(n // 64)), "grads": [100 + i for i in range(grads)], "best_of": 0},
            evals=sim.EVALS - e0, start=t0)
@@ -338,6 +326,8 @@ def bench(methods, seeds=10, seconds=300.0, generations=0, maps=("state",)):
     """Every method from every seed on every map ("state": rl.TARGET's; "val": rl.train's 6 held-out Kelantan views), at
     the same wall-clock (or the same generations), on this machine. -> runs, recorded with a table: per method and map
     the interquartile mean score over the seeds and its 95% bootstrap interval."""
+    if not set(methods) <= set(METHODS) or not set(maps) <= {"state", "val"}:  # a typo stops here, not hours into the runs
+        raise SystemExit(f"methods: {', '.join(METHODS)}; maps: state, val")
     import rl
 
     t0, e0, todo = time.time(), sim.EVALS, []
@@ -374,6 +364,14 @@ def bench(methods, seeds=10, seconds=300.0, generations=0, maps=("state",)):
     return runs
 
 
+def _summary(e):
+    """An exam's district means, its 3 worst districts (and as text) and the SK Kota -> KB Mall trip as text."""
+    means = {d: float(np.mean(list(v.values()))) for d, v in e["districts"].items()}
+    worst = sorted(means.items(), key=lambda kv: kv[1])[:3]
+    mins, changes = e["trips"]["SK Kota -> KB Mall"]
+    return means, worst, ", ".join(f"{d} {v:.0%}" for d, v in worst), "no bus" if not math.isfinite(mins) else f"{mins:.0f} min, {changes} chg"
+
+
 def sweep(routes=(12, 16, 20, 24, 32), buses=(64, 100, 200), seconds=300):
     """Today's design (server.design, rl+ga) of the state map at each route count x fleet, each judged by the exam
     (exam.exam): a row printed as it lands, and all of them recorded. -> rows"""
@@ -391,11 +389,7 @@ def sweep(routes=(12, 16, 20, 24, 32), buses=(64, 100, 200), seconds=300):
             server.design(rl.target().model_copy(update={"name": name, "optimizer": "rl+ga", "seconds": seconds,
                                                          "n_routes": R, "max_buses": B}))
             e = exam.exam(*exam.load(name))
-            means = {d: float(np.mean(list(v.values()))) for d, v in e["districts"].items()}
-            worst = sorted(means.items(), key=lambda kv: kv[1])[:3]
-            worst_txt = ", ".join(f"{d} {v:.0%}" for d, v in worst)
-            mins, changes = e["trips"]["SK Kota -> KB Mall"]
-            trip = "no bus" if not math.isfinite(mins) else f"{mins:.0f} min, {changes} chg"
+            means, worst, worst_txt, trip = _summary(e)
             row = {"name": name, "routes": R, "max_buses": B, "routes_run": e["routes"], "buses": e["buses"],
                    "riders": e["riders"], "covered_all": e["coverage"]["all"], "covered_rural": e["coverage"]["rural"],
                    "access": float(np.mean(list(e["access"].values()))), "worst": worst, "cost_day": e["cost_day"],
@@ -428,11 +422,7 @@ def price(values=(10, 25, 50), routes=(16, 32), seconds=300):
                                                          "n_routes": R, "max_buses": 0, "max_vh": 0, "max_bus_km": 0,
                                                          "rider_value": V}))
             e = exam.exam(*exam.load(name))
-            means = {d: float(np.mean(list(v.values()))) for d, v in e["districts"].items()}
-            worst = sorted(means.items(), key=lambda kv: kv[1])[:3]
-            worst_txt = ", ".join(f"{d} {v:.0%}" for d, v in worst)
-            mins, changes = e["trips"]["SK Kota -> KB Mall"]
-            trip = "no bus" if not math.isfinite(mins) else f"{mins:.0f} min, {changes} chg"
+            means, worst, worst_txt, trip = _summary(e)
             row = {"name": name, "rider_value": V, "routes": R, "routes_run": e["routes"], "buses": e["buses"],
                    "riders": e["riders"], "covered_all": e["coverage"]["all"], "covered_rural": e["coverage"]["rural"],
                    "cost_day": e["cost_day"], "rm_per_rider": e["cost_day"] / max(e["riders"], 1),
@@ -489,11 +479,17 @@ def compare(a, b, metric="score"):
 
     def runs(x):
         f, _, method = str(x).partition(".json:")
-        rs = json.loads(Path(f if f.endswith(".json") else f + ".json").read_text())["result"]["runs"]
+        f = f if f.endswith(".json") else f + ".json"
+        rs = json.loads(Path(f).read_text())["result"]["runs"]
+        ms = sorted({r["method"] for r in rs})
+        if not method and len(ms) > 1:  # else one method's run would silently stand in for another's
+            raise SystemExit(f"{f} holds several methods ({', '.join(ms)}): name one, as {f}:<method>")
         return {(r["map"], r["seed"]): r[metric] for r in rs if not method or r["method"] == method}
 
     A, B = runs(a), runs(b)
     both = sorted(set(A) & set(B))
+    if not both:
+        raise SystemExit(f"no runs in common (the same map and seed) in {a} and {b}")
     rel = all(A[x] for x in both)  # ratios unless some A is zero (a violation of 0 is feasible)
     val = (lambda x: B[x] / A[x] - 1) if rel else (lambda x: B[x] - A[x])
     d = np.array([val(x) for x in both])
@@ -725,8 +721,6 @@ if __name__ == "__main__" and sys.argv[1:2] == ["compare"]:
 if __name__ == "__main__":
     import tempfile
 
-    import numpy as np
-
     line = np.full((3, 3), np.inf)
     line[0, 1] = line[1, 0] = line[1, 2] = line[2, 1] = 2.0
     p = sim.Problem(time=line, od=np.ones((3, 3)) - np.eye(3), xy=np.zeros((3, 2)))
@@ -743,6 +737,16 @@ if __name__ == "__main__":
                 {"method": "x", "map": "state", "seed": s, "score": scores[s], "violation": viols[s]} for s in range(3)]}}))
         A, B = f"{tmp}/a.json", f"{tmp}/b.json"
         assert compare(A, B, "violation")[3:] == (0, 3) and compare(A, B, "score")[3:] == (1, 3)
+        Path(tmp, "c.json").write_text(json.dumps({"result": {"runs": [{"method": m, "map": "state", "seed": 0, "score": 1.0}
+                                                                     for m in ("x", "y")]}}))
+        # refused: two methods and none named; no runs in common; a typo in a method or a map (before any run)
+        for fn, args in ((compare, (A, f"{tmp}/c.json")), (compare, (A, f"{tmp}/b.json:y")), (bench, (["nope"],)),
+                         (bench, (["ga"], 1, 1.0, 0, ["stat"]))):
+            try:
+                fn(*args)
+                raise AssertionError(args)
+            except SystemExit:
+                pass
     assert tuple(d) == FIELDS and d["evals"] == 3 and d["seconds"] >= 2 and d["score_version"] == sim.SCORE_VERSION, d
     assert d["git"] and d["dirty"] is not None and d["cores"] and d["cpu"] and d["torch"] and d["config"]["out"] == tmp, d
     assert iqm([1, 2, 3, 100]) == 2.5 and iqm([5]) == 5.0  # one wild seed does not move it

@@ -66,7 +66,6 @@ def row(name, p, rs, secs=None):
     ok = "" if routes.valid(p, rs) else "  (breaks the stops-per-route rule)"
     took = f"{secs:6.0f}s" if secs is not None else "       "
     print(f"{name:34s} {m['att']:6.2f} {pct} {sum(m['route_min']):6.0f} {m['score']:7.2f} {took}{ok}", flush=True)
-    return m
 
 
 def compare(p, n_routes, secs):

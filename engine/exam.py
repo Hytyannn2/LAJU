@@ -67,10 +67,6 @@ MAX_CHANGES = 2
 REACH_M = 1000 * kelantan.WALK_CAP_MIN / kelantan.WALK_MIN_PER_KM
 
 
-def _walk(metres):
-    return metres / 1000 * kelantan.WALK_MIN_PER_KM
-
-
 @lru_cache
 def targets():
     """{kind: (n, 2) metres}: kelantan.places() by kind (schools, clinics, malls, rail stations, parks, ...), and towns
@@ -90,15 +86,11 @@ def targets():
 @lru_cache
 def homes():
     """(metres (n, 2), people (n,), town (n,) bool, district (n,)): where Kelantan's people live (kelantan.people)."""
-    import geopandas as gpd
-
     lat, lng, pop, _ = kelantan.population()
     blat, blng, ppl = kelantan.people()
     P = kelantan._m(blat, blng)
     town = (pop / 0.74)[cKDTree(kelantan._m(lat, lng)).query(P)[1]] >= TOWN_PER_KM2  # H3 hexagons: 0.74 km2
-    d = kelantan.districts()
-    j = gpd.sjoin(gpd.GeoDataFrame(geometry=gpd.points_from_xy(blng, blat), crs=d.crs), d, predicate="within", how="left")
-    return P, ppl, town, j[~j.index.duplicated()]["key"].fillna("other").to_numpy()
+    return P, ppl, town, kelantan._district_keys(kelantan.districts(), blng, blat, "other")
 
 
 def expand(p, net, rs, express=None):
@@ -166,12 +158,12 @@ def via(T, t, w):
     return out
 
 
-def _pairs(A, B, metres=REACH_M):
-    """Every (i, j) with A[i] within `metres` of B[j], and the walking minutes between them."""
-    lists = cKDTree(B).query_ball_point(A, metres) if len(B) else [[] for _ in A]
+def _pairs(A, B):
+    """Every (i, j) with A[i] within REACH_M of B[j], and the walking minutes between them."""
+    lists = cKDTree(B).query_ball_point(A, REACH_M) if len(B) else [[] for _ in A]
     i = np.repeat(np.arange(len(A)), [len(x) for x in lists])
     j = np.concatenate([np.asarray(x, int) for x in lists]) if len(i) else np.zeros(0, int)
-    return i, j, _walk(np.hypot(*(A[i] - B[j]).T)) if len(i) else np.zeros(0)
+    return i, j, kelantan._walk_min(np.hypot(*(A[i] - B[j]).T)) if len(i) else np.zeros(0)
 
 
 def exam(p, net, rs, heads, express=None, timetable=None, hubs=()):
@@ -205,7 +197,7 @@ def exam(p, net, rs, heads, express=None, timetable=None, hubs=()):
         T, C = at(k)
         Q = np.vstack([tg.get(k, np.zeros((0, 2))) for k in kinds])
         dq, near = cKDTree(Q).query(P)
-        time = np.where(dq <= REACH_M, _walk(dq), np.inf)  # on foot all the way
+        time = np.where(dq <= REACH_M, kelantan._walk_min(dq), np.inf)  # on foot all the way
         foot = time <= limit
         qi, qt, qw = _pairs(Q, SP)
         if how == "any":
@@ -325,8 +317,7 @@ def load(name):
     change its exam; if its routes no longer match those (a stop it used is gone), at what sim.evaluate runs today."""
     import server
 
-    d = next((x for x in (json.loads(f.read_text()) for f in sorted(server.RESULTS.glob("run-*.json"), reverse=True))
-              if x["input"]["name"] == name), None)
+    d = server._run_named(name)
     if d is None:
         raise SystemExit(f"no saved run named {name!r}")
     p, net, _, lk = server._problem(server.DesignRequest(**d["input"]))
@@ -348,8 +339,7 @@ def save_basmy():
     LAJU design's and the website draws it; the exam rides its own stops and times (official())."""
     import server
 
-    b, runs = basmy(), [json.loads(f.read_text()) for f in sorted(server.RESULTS.glob("run-*.json"), reverse=True)]
-    spots = next(x["input"]["spots"] for x in runs if x["input"]["name"] == "Kelantan network")
+    b, spots = basmy(), server._run_named("Kelantan network")["input"]["spots"]
     base = server.DesignRequest(name="BAS.MY today", bbox=server.KELANTAN, n_routes=len(b), n_stops=150, optimizer="baseline",
                                 max_route_min=0, spots=spots)
     p, net, _, _ = server._problem(base)

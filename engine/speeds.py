@@ -1,5 +1,5 @@
 """Bus speeds by road class and period from the GPS log (plan.md section 15.2 steps 1-4; T-D1 part 1: observe and fit, nothing
-applied: kelantan.py and every saved run are unchanged).
+applied then; since 2026-12-12 kelantan.ROADS holds the all-day medians of 36 days, score v4.2).
 
     python speeds.py --test                          -> self-check: "ok ..."
     python speeds.py [--days 2026-12-01,...] [--out ..\\results\\speeds]
@@ -30,7 +30,7 @@ GAP_S = 120     # consecutive matched pings this many seconds apart or more make
 FROZEN_S = 600  # no bus time for this long in service hours (SERVICE): a frozen feed, or the logger off
 SERVICE = (6, 22)
 MIN_N = 30      # observations a class needs before its observed speed replaces the kelantan.ROADS constant
-VERSION = "speeds.py 1 (T-D1 part 1, 2026-12-09)"
+VERSION = "speeds.py 2 (T-D1 part 1, 2026-12-09; fixes 2026-12-10: stale rows, stopped pings, table column)"
 FIELDS = ("day", "u", "v", "cls", "metres", "seconds", "hour")
 
 
@@ -104,7 +104,8 @@ def observe(day, rows, net, ways):
             if not 0 < sec < GAP_S:
                 c["long"] += 1
                 continue
-            if "STOPPED_AT" in (pings[k1].get("status"), pings[k2].get("status")):
+            if any(r.get("status") == "STOPPED_AT" for r in pings[k1:k2 + 1]):  # dwell at either end or in between (dots
+                # within basmy_map.JITTER_M of the last are not matched, so a bus standing at a stop sits inside a pair)
                 c["stopped"] += 1
                 continue
             if len(h2) < 2 or h2[0] != h1[-1]:  # no road between the two dots (one-node hop: the trace starts or stands)
@@ -155,7 +156,7 @@ def table(res, order, days, nobs, report):
     names = [name for name, _, _ in kelantan.PERIODS]
     lines = [f"speeds.py: observed bus speeds, km/h. Days {days}, {nobs} link observations. {VERSION}.",
              "median: weighted by metres; mean: metres over seconds. used = median if n >= %d, else the constant." % MIN_N,
-             "", f"{'road class':<15}{'today':>6}{'median':>8}{'mean':>8}{'n':>7}{'used':>7}  "
+             "", f"{'road class':<15}{'today':>6}{'median':>8}{'mean':>8}{'n':>9}{'used':>7}  "
              + "  ".join(f"{name} {s}-{e} (median n)" for name, s, e in kelantan.PERIODS)]
     for c in order:
         n, med, mean = res[c]["all"]
@@ -163,7 +164,7 @@ def table(res, order, days, nobs, report):
         used = med if n >= MIN_N else const
         cells = ["%s (%d)" % (fmt(res[c][p][1]) if res[c][p][0] >= MIN_N else "-", res[c][p][0]) for p in names]
         note = "" if n >= MIN_N else "  <- under %d: constant kept" % MIN_N
-        lines.append(f"{c:<15}{fmt(const):>6}{fmt(med):>8}{fmt(mean):>8}{n:>7}{fmt(used):>7}  " + "  ".join(cells) + note)
+        lines.append(f"{c:<15}{fmt(const):>6}{fmt(med):>8}{fmt(mean):>8}{n:>9}{fmt(used):>7}  " + "  ".join(cells) + note)
     return "\n".join(lines + [""] + report) + "\n"
 
 
@@ -176,7 +177,8 @@ def build(days=None):
     links, report = [], []
     for f in files:
         with open(f, newline="", encoding="utf-8") as h:
-            rows = list(csv.DictReader(h))
+            rows = [r for r in csv.DictReader(h) if r["time"].startswith(f.stem)]  # the feed re-sends a sleeping bus's
+            # last dot from the day before: logged again in this day's file, it made false overnight "frozen" stretches
         gaps = frozen_gaps(rows)  # before observe: fill changes the rows
         got, c = observe(f.stem, rows, nt, ways)
         links += got

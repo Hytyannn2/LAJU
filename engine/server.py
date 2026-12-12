@@ -64,10 +64,8 @@ class DesignRequest(BaseModel):
 
 
 def _path(rid):
-    if not re.fullmatch(r"run-\d{8}-\d{6}-\d{6}", rid):
-        raise HTTPException(404, "no such run")
     f = RESULTS / f"{rid}.json"
-    if not f.exists():
+    if not re.fullmatch(r"run-\d{8}-\d{6}-\d{6}", rid) or not f.exists():
         raise HTTPException(404, "no such run")
     return f
 
@@ -83,6 +81,12 @@ def _save(f, d):
             if attempt == 4:
                 raise
             time.sleep(0.2 * 2 ** attempt)
+
+
+def _run_named(name):
+    """The newest saved run of that name (its whole file: input, output), or None."""
+    return next((d for d in (json.loads(f.read_text()) for f in sorted(RESULTS.glob("run-*.json"), reverse=True))
+                 if d["input"]["name"] == name), None)
 
 
 def _problem(req):
@@ -182,8 +186,7 @@ def basmy_live(minutes: float = 5):
     last = {}
     if f.exists():
         with open(f, newline="") as h:
-            for r in csv.DictReader(h):
-                last[r["bus"]] = r
+            last = {r["bus"]: r for r in csv.DictReader(h)}
     codes = _route_codes()
     return {"time": now.isoformat(timespec="seconds"), "buses": [
         {"bus": b, "lat": float(r["lat"]), "lng": float(r["lng"]), "time": r["time"], "trip": r["trip"],
