@@ -6,7 +6,9 @@ can wait (Problem.rest_end), and end only once they run Problem.min_route_min. T
 Training (T-F1 step 5, plan.md T-C3): imitate the best found. k route sets are sampled for one city; the best by
 sim.key goes into an archive (one entry per training map, models/archive.json, kept across nights) when it beats the
 entry there; then one cross-entropy step makes the archive's design likelier (expert iteration, Anthony et al. 2017;
-self-imitation, Oh et al. 2018). The learning rate decays over the night (cosine, to a tenth: T-C1). Before 2026-12-08:
+self-imitation, Oh et al. 2018). Since 2026-12-13 (plan.md T-C5) a few destroy-and-repair moves (search.lns's, T-B2)
+first polish the better of the visit's best and the archive's design, so the teacher beats the student by more than
+luck. The learning rate decays over the night (cosine, to a tenth: T-C1). Before 2026-12-08:
 REINFORCE with a shared baseline (Kool et al. 2019; Kwon et al. 2020, POMO), which ranks by `score` (no price) and
 plateaued. Cities: random planner map views of Kelantan, from a third of the state to all of it, at 8-40 routes, half
 with a fleet of buses and half in price mode (kelantan.build, RM score), and random synthetic cities (minutes score,
@@ -52,6 +54,7 @@ KEEP_CHECKPOINTS = 5  # the newest ones stay
 FS, FD = 17, 14       # node features: per city (Graph.x) and per decision (Rollouts.features); FS 16 before 2026-12-08
 SYNTHETIC = 0.2       # share of training cities that are synthetic (minutes score, keeps Mandl in reach)
 ENTROPY = 0.01        # exploration bonus per decision
+LNS_MOVES = 4         # destroy-and-repair moves on each visit's design before the archive update (T-C5); 0: T-C3 alone
 CHUNK = 20_000        # nodes per batch when re-running the decisions with gradients (bounds memory)
 CACHED = 30           # training cities each worker keeps prepared (Graph); more is faster, but ~1-7 MB each
 LIVE_S = 10           # seconds between the live designs of the Kelantan network the website shows while the AI trains
@@ -295,8 +298,8 @@ def single(trace, b):
 
 @torch.no_grad()
 def replay(G, acts):
-    """The decisions that build the route set the actions `acts` built on G (a trace, k = 1), or None if G's rules no
-    longer allow one of them (plan.md rl.trace, T-C3)."""
+    """The decisions that build the route set the actions `acts` built on G (a trace, k = 1) and that set's routes
+    (locked ones left out), or None if G's rules no longer allow one of them (plan.md rl.trace, T-C3)."""
     s, trace = Rollouts(G, 1), []
     for a in acts:
         m = s.mask()
@@ -304,7 +307,29 @@ def replay(G, acts):
             return None
         trace.append((s.features(m), s.end.clone(), m, torch.tensor([a]), s.alive.clone()))
         s.act(trace[-1][3])
-    return None if s.alive[0] else trace
+    return None if s.alive[0] else (trace, s.sets[0][len(G.locked):])
+
+
+@torch.no_grad()
+def polish(net, G, key, rs, acts, moves, gen, rng, k=16):
+    """plan.md T-C5: `moves` destroy-and-repair moves (search.lns, T-B2) on one design of G (a training map: no locked
+    routes): drop 1-3 routes, the policy redraws them around the rest (k tries), the best try stays when it beats the
+    design. A route's rules read only that route, so each route keeps the decisions that drew it and the result replays
+    as it is (no guessing a trace from stops). rs, acts: the design's routes and decisions, in the same order.
+    -> (key, decisions) when a move won, else None"""
+    cut = lambda a: np.split(np.asarray(a), np.flatnonzero(np.asarray(a) == G.n) + 1)[:-1]  # the decisions of each route
+    rts, H, g, better = list(zip(rs, cut(acts))), net.encode(G), copy.copy(G), False  # g: G with the kept routes locked
+    for _ in range(moves):
+        drop = set(rng.choice(len(rts), int(rng.integers(1, min(3, len(rts)) + 1)), replace=False).tolist())
+        kept = [x for j, x in enumerate(rts) if j not in drop]
+        g.locked = [r for r, _ in kept]
+        sets, trace = rollout(net, g, k, gen=gen, H=H)
+        keys = [sim.key(evaluate(G.p, x)) for x in sets]
+        c = min(range(k), key=keys.__getitem__)
+        if keys[c] < key:  # ponytail: random routes to drop; search.lns's least-used-per-bus pick if moves rarely win
+            key, better = keys[c], True
+            rts = kept + list(zip(sets[c][len(kept):], cut([int(t[3]) for t in single(trace, c)])))
+    return (key, [int(a) for _, x in rts for a in x]) if better else None
 
 
 def imitate(net, opt, G, trace):
@@ -541,13 +566,14 @@ def _awake(on):
         ctypes.windll.kernel32.SetThreadExecutionState(0x80000001 if on else 0x80000000)  # continuous + system required
 
 
-def _worker(rank, net, stop, lr, k, seed, threads, steps, evals, maps, archive, frac):
-    """One training process: per map, k samples; the best goes into the archive when it beats the entry there; one
-    imitation step towards the archive's design (synthetic cities: towards this visit's best, no archive)."""
+def _worker(rank, net, stop, lr, k, seed, threads, steps, evals, maps, archive, frac, moves):
+    """One training process: per map, k samples; the better of their best and the archive's design gets `moves`
+    destroy-and-repair moves (T-C5) and goes into the archive when it beats the entry there; one imitation step towards
+    the archive's design (synthetic cities: towards this visit's polished best, no archive)."""
     torch.set_num_threads(threads)
     cities = pickle.loads(maps.read_bytes())
     rng, gen = np.random.default_rng(seed + rank), torch.Generator().manual_seed(seed + rank)
-    opt, graphs, won, counted = torch.optim.Adam(net.parameters(), lr), {}, [], sim.EVALS
+    opt, graphs, won, polished, counted = torch.optim.Adam(net.parameters(), lr), {}, [], [], sim.EVALS
     while not stop.is_set():
         for g in opt.param_groups:  # cosine decay over the night, to a tenth (plan.md T-C1)
             g["lr"] = lr * (0.1 + 0.45 * (1 + math.cos(math.pi * min(frac.value, 1.0))))
@@ -562,13 +588,20 @@ def _worker(rank, net, stop, lr, k, seed, threads, steps, evals, maps, archive, 
         sets, trace = rollout(net, G, k, gen=gen)
         keys = [sim.key(evaluate(G.p, rs)) for rs in sets]
         b = min(range(k), key=keys.__getitem__)
+        key, tr, rs = keys[b], single(trace, b), sets[b]
         old = archive.get(i) if i is not None else None
-        tr = None if old is None or keys[b] < tuple(old[0]) else replay(G, old[1])
-        if tr is None:  # a better design (or the archived one no longer replays under today's rules): it becomes the entry
-            tr = single(trace, b)
-            if i is not None:  # ponytail: two workers on one map at once may keep the worse of their two; rare, no lock
-                archive[i] = (keys[b], [int(t[3]) for t in tr])
-        won.append(old is not None and keys[b] < tuple(old[0]))
+        again = None if old is None or key < tuple(old[0]) else replay(G, old[1])
+        if again:  # the archive's design is no worse: it is the one to polish and imitate
+            key, (tr, rs) = tuple(old[0]), again
+        new = polish(net, G, key, rs, [int(t[3]) for t in tr], moves, gen, rng) if moves else None
+        if new:
+            key, tr = new[0], replay(G, new[1])[0]
+        # a better design (or the archived one no longer replays under today's rules): it becomes the entry
+        # ponytail: two workers on one map at once may keep the worse of their two; rare, no lock
+        if i is not None and (new or not again):
+            archive[i] = (key, [int(t[3]) for t in tr])
+        won.append(old is not None and key < tuple(old[0]))
+        polished.append(new is not None)
         imitate(net, opt, G, tr)
         with steps.get_lock():
             steps.value += 1
@@ -576,12 +609,13 @@ def _worker(rank, net, stop, lr, k, seed, threads, steps, evals, maps, archive, 
             evals.value += sim.EVALS - counted
         counted = sim.EVALS
         if rank == 0 and len(won) % 100 == 0:
-            print(f"        worker 0: of its last 100 maps, {sum(won[-100:])} got a better design in the archive", flush=True)
+            print(f"        worker 0: of its last 100 maps, {sum(won[-100:])} got a better design in the archive; "
+                  f"LNS moves improved the design on {sum(polished[-100:])}", flush=True)
 
 
-def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None, awake=True, maps=None):
+def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None, awake=True, maps=None, moves=LNS_MOVES):
     """Train for `minutes` the computer is awake (from scratch, or from the weights file `start`): `workers` processes update one shared
-    network (Hogwild, Recht et al. 2011). Saves the network to `out` whenever it beats the best so far (the file already
+    network (Hogwild, Recht et al. 2011), each visit's design first polished by `moves` LNS moves (T-C5). Saves the network to `out` whenever it beats the best so far (the file already
     there included) on held-out cities, best of 8 samples. Progress for the website goes to out.with_suffix('.json'), and
     every LIVE_S seconds the policy's design of the Kelantan network to server.RL_LIVE (the website's AI training map).
     Every CHECKPOINT_MIN awake minutes the network also goes to CHECKPOINTS, and the archive of the best design per
@@ -597,7 +631,7 @@ def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None,
     t0, maps = time.time(), maps or cities_file()
     config = {"minutes": minutes, "workers": workers, "lr": lr, "k": k, "seed": seed, "out": out, "start": start,
               "maps": maps, "regime": "free", "routes": search.FREE, "rule": "imitate the archive (T-C3), cosine lr (T-C1)",
-              "synthetic": SYNTHETIC, "entropy": ENTROPY, "cached": CACHED, "target": TARGET, "checkpoint_min": CHECKPOINT_MIN}
+              "lns_moves": moves, "synthetic": SYNTHETIC, "entropy": ENTROPY, "cached": CACHED, "target": TARGET, "checkpoint_min": CHECKPOINT_MIN}
     print(f"training maps: {maps}", flush=True)
     if not maps.exists():
         maps.with_suffix(".part").write_bytes(pickle.dumps(kelantan_cities(300, seed=1)))
@@ -650,8 +684,8 @@ def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None,
                     "entries": {str(i): [list(e[0]), e[1]] for i, e in archive.items()}})
 
     steps, evals, stop, frac = mp.Value("i", 0), mp.Value("q", 0), mp.Event(), mp.Value("d", 0.0)
-    procs = [mp.Process(target=_worker, args=(r, net, stop, lr, k, seed, max(1, 8 // workers), steps, evals, maps, archive, frac))
-             for r in range(workers)]
+    procs = [mp.Process(target=_worker, args=(r, net, stop, lr, k, seed, max(1, 8 // workers), steps, evals, maps, archive, frac,
+                                                   moves)) for r in range(workers)]
     for x in procs:
         x.start()
     log, live, s, last = {"cities": len(pickle.loads(maps.read_bytes())), "history": [], "found": []}, True, 0.0, time.time()
@@ -759,14 +793,21 @@ if __name__ == "__main__":
     G = Graph(p, 6)
     sets, trace = rollout(net, G, 4, gen=torch.Generator().manual_seed(1))
     tr = single(trace, 1)
-    rp = replay(G, [int(t[3]) for t in tr])
-    assert rp is not None and len(rp) == len(tr) and all(torch.allclose(u[0], v[0], atol=1e-5) for u, v in zip(tr, rp))
+    rp, rr = replay(G, [int(t[3]) for t in tr])
+    assert rr == sets[1] and len(rp) == len(tr) and all(torch.allclose(u[0], v[0], atol=1e-5) for u, v in zip(tr, rp))
     assert replay(G, [G.n]) is None  # "end the route" before one starts
     opt = torch.optim.Adam(net.parameters(), 1e-3)
     l0 = imitate(net, opt, G, rp)
     for _ in range(5):
         l1 = imitate(net, opt, G, rp)
     assert l1 < l0, (l0, l1)
+    # T-C5: moves beat a greedy design, and their decisions replay to the very routes and score; G stays unlocked
+    (rs,), trace = rollout(net, G, 1, greedy=True)
+    key = sim.key(evaluate(p, rs))
+    new = polish(net, G, key, rs, [int(t[3]) for t in trace], 8, torch.Generator().manual_seed(0), np.random.default_rng(0))
+    assert new is not None and new[0] < key, key
+    rr = replay(G, new[1])[1]
+    assert sim.key(evaluate(p, rr)) == new[0] and len(rr) == 6 and routes.valid(p, rr) and G.locked == [], rr
     w = Net().state_dict()  # a brain from before the rider's value (FS 16) loads and reads it as zero
     w["inp.weight"] = w["inp.weight"][:, :16]
     w = _weights(w)
