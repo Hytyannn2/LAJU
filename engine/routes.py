@@ -9,10 +9,13 @@ evolve():   genetic algorithm over whole route sets (Phase 4), operators after M
 """
 import random
 import time
+from itertools import combinations, permutations
 
 import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra
 
-from sim import evaluate, key, quickest
+from sim import UTURN_MIN, _forks, _late, _turns, apart, evaluate, key, quickest
 
 
 def path(pred, i, j):
@@ -96,6 +99,125 @@ def candidates(p):
                     if kept == 2:
                         break
     return out
+
+
+def _ways(p, src):
+    """Quickest ways from each stop in src, U-turn minutes counted (sim.quickest leaves them out): a search over the links
+    instead of the stops. -> (minutes, src x stop; way(k, j): the stops from src[k] to j)."""
+    t = np.where(np.isfinite(p.time), p.time, 0)
+    A, B = np.nonzero(t)
+    m = len(A)
+    i, j = np.nonzero((B[:, None] == A) & (A[:, None] != B))  # link i, then link j
+    turn = [(a, b, c) in p.uturn for a, b, c in zip(A[i].tolist(), B[i].tolist(), B[j].tolist())]
+    k, first = np.nonzero(np.asarray(src)[:, None] == A)
+    net = csr_matrix((np.r_[t[A[j], B[j]] + UTURN_MIN * np.array(turn, float), t[A[first], B[first]]],
+                      (np.r_[i, m + k], np.r_[j, first])), shape=(m + len(src),) * 2)
+    mins, pred = dijkstra(net, indices=np.arange(m, m + len(src)), return_predecessors=True)
+    best, last = np.full((len(src), len(t)), np.inf), np.full((len(src), len(t)), -1)
+    best[np.arange(len(src)), src] = 0
+    for q in range(m):
+        x = np.flatnonzero(mins[:, q] < best[:, B[q]])
+        best[x, B[q]], last[x, B[q]] = mins[x, q], q
+
+    def way(k, j):
+        r, q = [], last[k, j]
+        while 0 <= q < m:
+            r.append(int(B[q]))
+            q = pred[k, q]
+        return [int(src[k])] + r[::-1]
+
+    return best, way
+
+
+def _joiners(p):
+    """The legal routes through two main towns or more (p.towns), once per problem: the quickest way from a place a route may
+    end, by a key stop of one town and one of another, to a place it may end: the town itself or a third one, else the next
+    place beyond it. Every one that ends in towns, and the three shortest others for each two stops. Keeps every hard rule:
+    short, cap, ends, max_len. -> (routes, minutes, town x route, stop x route)"""
+    if "_join" in p.__dict__:
+        return p._join
+    n, D, crooked = len(p.od), quickest(p)[0], p.max_detour or np.inf
+    ends = list(range(n)) if p.rest_end is None else np.flatnonzero(p.rest_end).tolist()
+    gates = {g: i for i, t in enumerate(p.towns) for g in t}
+    src = sorted({*ends, *gates})
+    at = {s: k for k, s in enumerate(src)}
+    T, way = _ways(p, src)
+    to = {g: sorted((T[at[e], g], way(at[e], g)[:-1]) for e in ends if np.isfinite(T[at[e], g])) for g in gates}
+    on = {g: sorted((T[at[g], e], way(at[g], e)[1:]) for e in ends if np.isfinite(T[at[g], e])) for g in gates}
+    found = {}
+    for a, b in permutations(gates, 2):
+        if gates[a] == gates[b] or not np.isfinite(T[at[a], b]):
+            continue
+        mid = way(at[a], b)
+        us, vs = ([(t, w) for t, w in legs if not set(w) & set(mid)] for legs in (to[a], on[b]))
+        us = [(t, w) for t, w in us if a not in ends or not w or w[0] in gates]
+        vs = [(t, w) for t, w in vs if b not in ends or not w or w[-1] in gates]
+        left = 3
+        for _, r in sorted((t + x, tuple(u + mid + v)) for t, u in us for x, v in vs):
+            if r in found or r[::-1] in found:
+                left -= 1
+            elif (left > 0 or {r[0], r[-1]} <= set(gates)) and len(set(r)) == len(r) and p.min_len <= len(r) <= p.max_len:
+                f, c = (sum(p.time[x, y] for x, y in zip(q, q[1:])) + _turns(p, r) for q in (r, r[::-1]))
+                if min(f, c) - _turns(p, r) >= p.min_route_min and f <= crooked * D[r[0], r[-1]] and c <= crooked * D[r[-1], r[0]] \
+                        and not _forks(p, r) and not (p.max_route_min and _late(p, [r], {"route_min": [f], "route_min_back": [c]})):
+                    found[r] = max(f, c)
+                    left -= 1
+    rs = [list(r) for r in sorted(found)]
+    stops = np.zeros((n, len(rs)), np.float32)
+    for k, r in enumerate(rs):
+        stops[r, k] = 1
+    p._join = rs, np.array([found[tuple(r)] for r in rs]), np.array([stops[list(t)].any(0) for t in p.towns]), stops
+    return p._join
+
+
+def backbone(p, have=(), rng=None):
+    """The shortest legal routes that, with the routes in `have`, join every pair of main towns within max_transfers changes
+    (sim.apart); [] when those already do. It starts from all of them, drops the longest ones the rest can do without, then
+    takes out one or two routes and puts at most one back while that is shorter. rng: each route's minutes count up to half
+    more, at random, so that a search meets other ways to join the towns."""
+    if len(p.towns) < 2 or not apart(p, have) or not _joiners(p)[0]:
+        return []
+    rs, mins, at, on = _joiners(p)
+    H, K = np.zeros((len(p.od), len(have)), np.float32), 2 if p.max_transfers is None else p.max_transfers
+    for k, r in enumerate(have):
+        H[r, k] = 1
+    on = np.c_[on, H]
+    at = np.c_[at, np.array([H[list(t)].any(0) for t in p.towns])].astype(bool)
+    mins = np.r_[mins if rng is None else mins * rng.uniform(1, 1.5, len(mins)), np.zeros(len(have))]  # routes there are free
+    there = list(range(len(rs), len(mins)))
+    meet, go = (on.T @ on > 0).astype(np.float32), at.astype(np.float32)  # routes with a stop in common
+    for _ in range(K):
+        go = (go @ meet > 0).astype(np.float32)
+    pairs = np.nonzero(np.triu(go @ at.T > 0, 1))  # the pairs that some legal routes can join: a small map may hold others
+
+    def joins(P, X):
+        """Per route: does adding it to the routes P join every pair? (and True when they all are without it)"""
+        M, go, y = X[:, P], at[:, P].astype(np.float32), [at]
+        for _ in range(K):
+            y.append(y[-1] | (go @ X > 0))  # towns that reach each route after one more ride
+            go = (go @ M > 0).astype(np.float32)
+        a, b = (x[~(go @ at[:, P].T > 0)[pairs]] for x in pairs)
+        return np.logical_or.reduce([y[i][a] & y[K - i][b] for i in range(K + 1)]).all(0), not len(a)
+
+    S = list(range(len(rs)))
+    for k in np.argsort(-mins[:len(rs)], kind="stable").tolist():
+        P = [i for i in S if i != k] + there
+        if joins(P, meet[P])[1]:
+            S.remove(k)
+    while S:
+        P = S + there
+        X, new = meet[P], (1e-9, None)
+        for out in [(k,) for k in range(len(S))] + list(combinations(range(len(S)), 2)):
+            keep = [k for k in range(len(P)) if k not in out]
+            ok, done = joins([P[k] for k in keep], X[keep])
+            x = np.where(ok, mins, np.inf)
+            won = mins[[S[k] for k in out]].sum() - (0 if done else x.min())
+            if won > new[0]:
+                new = won, [S[k] for k in keep if k < len(S)] + ([] if done else [int(x.argmin())])
+        if new[1] is None:
+            break
+        S = new[1]
+    return [list(rs[k]) for k in S]
 
 
 def select(p, n_routes, locked=(), seconds=60.0, seed=0, short=50):
@@ -276,6 +398,8 @@ def valid(p, rs):
 
 
 if __name__ == "__main__":
+    from dataclasses import replace
+
     from sim import Problem
 
     side = 5  # 5x5 grid, 3-minute links, demand towards the centre
@@ -314,6 +438,11 @@ if __name__ == "__main__":
     assert len({min(tuple(r), tuple(r[::-1])) for r in cs}) == len(cs)
     s = select(p, 4, lock, seconds=2)
     assert s[0] == lock[0] and len(s) == 4 and valid(p, s), s
+    q = replace(p, towns=((0,), (4,), (20,), (24,)))  # towns at the corners: three sides of the square join them all
+    b = backbone(q)
+    assert len(b) == 3 and all(len(r) == 5 and q.rest_end[r[0]] and q.rest_end[r[-1]] for r in b) and not apart(q, b), b
+    assert backbone(q, b) == [] and len(backbone(q, b[:1])) == 2 and not apart(q, b[:1] + backbone(q, b[:1]))
+    assert not apart(q, backbone(q, rng=np.random.default_rng(1))) and backbone(replace(q, towns=((0,), (4, 24)), max_len=3)) == []
     calls = []  # T-B4: a proposer's route goes in when the GA draws a new route
     gen = evolve(p, 4, lock, seed=1, propose=lambda rs, k: calls.append(len(rs)) or [6, 7, 8])
     last = [next(gen)[0][1] for _ in range(10)][-1]

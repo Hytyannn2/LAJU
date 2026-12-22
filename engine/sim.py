@@ -33,18 +33,26 @@ from scipy.optimize import linear_sum_assignment
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 
-SCORE_VERSION = "v4.2"  # how evaluate() scores (plan.md T-A6). Any change to the score bumps it and stores the new GOLDEN
+SCORE_VERSION = "v4.5"  # how evaluate() scores (plan.md T-A6). Any change to the score bumps it and stores the new GOLDEN
 # (the self-check fails until then): results, records and training maps of different versions are never mixed.
 # v4.0 2026-11-08: riders only, coverage a floor (COVER_SHORT). v4.1 2026-11-14 (plan.md stage 1): BUS_ASC refitted to
 # today's graph (calib.py), express links stop again to meet the coverage floor (_floor), vehicle-hour and bus-km budgets
 # and a night a route may skip (Problem.budget_vh, budget_km, must_run; kelantan.MUST_RUN), m["violation"] and key()
 # v4.2 2026-12-12 (T-D1): road speeds are BAS.MY's observed medians (kelantan.ROADS) and a stop costs 24 s (DWELL_MIN), from
 # 36 days of GPS; roads.npz, zones.npz and calibration.json rebuilt. The toy keeps v4.1's value: its links hold 10 min of dwell at any DWELL_MIN
-GOLDEN = 182.9223213967183  # the golden toy's scores (self-check) under SCORE_VERSION; v4.0's toy: 52.435668351630376
+# v4.3 2026-12-19: a key stop on a dual road is a pair, one stop each side (kelantan.sides): buses no longer loop round to
+# reach the far side nor pay a U-turn for it; the airport is its terminal. New stop graph, calibration.json refitted; the toy keeps its value
+# v4.4 2026-12-19 (owner): every jajahan town joined to every other within max_transfers changes (Problem.towns, apart), with the cap
+# widened where no bus could keep it (_remote, town_min) and a bus every two hours there (FAR_HEADWAY); a U-turn's minutes no longer lift
+# a route over min_route_min (_stubs); no route serves both arms of one junction (_forks). The toy has two towns now
+# v4.5 2026-12-20: trips start and end at the key stop nearest their door, no longer all at the one nearest their demand zone's
+# centre (kelantan.build step 4); calibration.json refitted; the toy keeps v4.4's value
+GOLDEN = 238.11121179131976  # the golden toy's scores (self-check) under SCORE_VERSION; v4.1-v4.3's toy: 182.9223213967183 (no towns)
 EVALS = 0  # evaluate() calls in this process: experiment records count the search effort (plan.md T-A1)
 PEAK_SHARE = 0.1  # share of daily trips in the busiest hour
 LAYOVER_MIN = 10  # turnaround time per round trip
 UTURN_MIN = 10    # a bus cannot U-turn mid-road: time to find a roundabout and come back (calibration knob)
+FORK_KM = 1.0     # two dead ends nearer than this by road are two arms of one junction: a route serves one (_forks; calibration knob)
 DWELL_MIN = 0.4   # time lost per intermediate stop (Problem.time includes it; express links skip it). 24 s: the median over
 # BAS.MY's 32 route-directions of (GPS trip minutes - minutes at kelantan.ROADS speeds) / stops between (results/dwell.py
 # method, 2026-12-12). It holds the slowing at stops and the jams the median speed leaves out. Was a 30 s guess until v4.2
@@ -87,6 +95,7 @@ CATEGORIES = (  # name, minimum service (a bus at least every ... min), passenge
     ("intertown", 60, 45, 3.5),  # coach, seated: town to town along a corridor
 )  # minimum service 10 / 15 / 30 min until 2026-10-18: quiet routes then needed as many buses as busy ones
 HEADWAYS = tuple(c[1] for c in CATEGORIES)
+FAR_HEADWAY = 120  # minimum service of a route longer than max_route_min, which only a far town allows (_remote, town_min)
 C_KM = 3.4  # RM per bus-km (with empty runs from depots): the contract rate implied for BAS.MY (plan.md §16.4); F-a, T-F1
 C_BUS = 0.0  # RM per bus owned, a day (depreciation, driver): 0 until an operator's figure is known (plan.md §16.4)
 RIDER_VALUE = 25.0  # RM a day one rider is worth (F-b, owner default 2026-11-23): what BAS.MY pays per rider in the model,
@@ -117,6 +126,7 @@ class Problem:
     min_route_min: float = 0.0    # shortest one-way trip a route should take (SHORT), 0 = none
     max_detour: float = 0.0       # a route may take this x the quickest drive between its two ends (no hooks), 0 = none
     uturn: frozenset = frozenset()  # (a, b, c): going a -> b -> c means turning back at b
+    dead: frozenset = frozenset()   # (a, b, c): the way on from b runs back over the way in, one of the two links under FORK_KM
     headways: tuple = ()          # per bus category: a bus at least this often; () = no waiting, no fleet (Mandl convention)
     mids: np.ndarray | None = None  # (n, n) stops along each link, between its two key stops (counted for categories)
     walk: np.ndarray | None = None  # (n,) minutes the residents around each key stop walk to it, per trip end
@@ -145,6 +155,8 @@ class Problem:
     rest_end: np.ndarray | None = None    # (n,) bool: near enough such a place for a route to end here
     depot_km: np.ndarray | None = None    # (n,) km from the nearest depot to each stop, and back
     keep: tuple = ()                      # routes of the master network being improved: changing one costs (KEEP)
+    towns: tuple = ()                     # the key stops of each main town (kelantan: one a district): every pair joined (apart)
+    town_min: tuple = ()                  # per main town: minutes of its quickest legal route to another one if over max_route_min, else 0
 
 
 def quickest(p):
@@ -209,6 +221,9 @@ def evaluate(p, routes, detail=False, fixed=None):
         stops = [len(r) + (0 if p.mids is None else int(sum(p.mids[a, b] for a, b in zip(r, r[1:])))) for r in routes]
         cats = [category(k, s) for k, s in zip(route_km, stops)]
         heads = [p.headways[c] for c in cats]
+        if len(p.towns) > 1 and p.max_route_min:  # over the cap: only the road to a far town may take a route there (_late)
+            heads = [max(h, FAR_HEADWAY) if sum(p.time[a, b] for a, b in zip(r, r[1:])) > p.max_route_min else h
+                     for h, r in zip(heads, routes)]
     else:
         cats, heads = [], [0.0] * len(routes)
     if p.drive is not None:
@@ -313,25 +328,88 @@ def explain(p, routes, m):
     return out
 
 
+def _stubs(p, routes, m):
+    """Routes shorter one way than min_route_min, a U-turn's minutes left out: two of them made a 10-minute shuttle round
+    AEON Mall and Terminal Bas a "20-minute" route in three designs (2026-12-19)."""
+    return sum(t - _turns(p, r) < p.min_route_min for r, t in zip(routes, m["route_min"]))
+
+
+def _forks(p, r):
+    """Links of route r under FORK_KM that lead from one dead end straight into another (its own two ends are dead ends): the
+    bus goes into one arm of a junction, back out and into the other, a T on the map. Found by the owner (2026-12-19) at AEON
+    Mall and Kolej Poly-Tech MARA, 575 m apart by road: in 4 of 11 test designs, worth 1.5% of the riders in the one measured.
+    A single side trip (a bus into a mall and out again) is none. ponytail: a through route with two short dips this near
+    each other counts too (Padang Merdeka, then Wan City World); compare the metres driven twice if that ever costs riders."""
+    if not p.dead or len(r) < 3:
+        return 0
+    dead = [True, *(t in p.dead for t in zip(r, r[1:], r[2:])), True]
+    return sum(bool(x and y and p.km[a, b] < FORK_KM) for x, y, a, b in zip(dead, dead[1:], r, r[1:]))
+
+
+def _remote(p):
+    """Links no route could run within max_route_min: from the last place a route may end before the link to the first one
+    after it is already longer (the road to Gua Musang: 120 min without a rest place). Once per problem."""
+    if "_far" not in p.__dict__:
+        D, E, far = quickest(p)[0], np.flatnonzero(p.rest_end), np.zeros(p.time.shape, bool)
+        for a, b in zip(*np.nonzero(np.isfinite(p.time) & (p.time > 0))):
+            to, on = D[E, a], D[b, E]  # only ends whose quickest way does not cross the link backwards
+            to, on = to[to < D[E, b] + D[b, a] - 1e-6], on[on < D[b, a] + D[a, E] - 1e-6]
+            far[a, b] = to.min(initial=np.inf) + p.time[a, b] + on.min(initial=np.inf) > p.max_route_min
+        p._far = far
+    return p._far
+
+
+def _late(p, routes, m):
+    """Minutes over max_route_min, both ways, all routes. Where towns must be joined, the minutes on links no route could
+    run within the cap do not count (_remote), and a route that joins a town whose quickest legal route to another one is
+    over the cap may take as long as that one (town_min): these towns would get no bus, or only one the wrong way."""
+    cap = [p.max_route_min] * len(routes)
+    if len(p.towns) > 1 and p.rest_end is not None:
+        far = _remote(p)
+        cap = [p.max_route_min + max(sum(p.time[a, b] for a, b in zip(x, x[1:]) if far[a, b]) for x in (r, r[::-1])) for r in routes]
+        for i, r in enumerate(routes):
+            own = max((t for g, t in zip(p.towns, p.town_min) if t and not set(g).isdisjoint(r)), default=0.0)
+            if own > cap[i] and sum(not set(g).isdisjoint(r) for g in p.towns) > 1:
+                cap[i] = own
+    return sum(max(0.0, t - c) + max(0.0, b - c) for t, b, c in zip(m["route_min"], m["route_min_back"], cap))
+
+
+def apart(p, routes):
+    """Share of the pairs of main towns (p.towns: the key stops of each) that no trip with at most max_transfers changes
+    joins. Owner, 2026-12-19: the network connects every jajahan, for the people and not for the riders it wins."""
+    on = np.zeros((len(p.od), len(routes)), int)
+    for i, r in enumerate(routes):
+        on[r, i] = 1
+    at = np.array([on[list(t)].any(0) for t in p.towns], int)  # town x route
+    go, meet = at, on.T @ on
+    for _ in range(len(routes) if p.max_transfers is None else p.max_transfers):
+        go = (go @ meet > 0).astype(int)
+    n = len(p.towns)
+    return 1 - float(np.triu(go @ at.T > 0, 1).sum()) / (n * (n - 1) / 2)
+
+
 def _shape(p, routes, m):
     """The score's multiplier for route km over budget, routes over the time cap, crooked minutes, route ends away from a
-    rest place, routes shorter than min_route_min, people near a stop short of min_cover and routes changed from the master
-    network (p.keep: m["changed"] says how many). Each factor is kept in m["penalties"] (plan.md T-A4: which rule
-    the score's spread comes from), multiplied in the order they appear."""
+    rest place, routes shorter than min_route_min, people near a stop short of min_cover, towns left apart (m["apart"]: the
+    share of pairs) and routes changed from the master network (p.keep: m["changed"] says how many). Each factor is kept in
+    m["penalties"] (plan.md T-A4: which rule the score's spread comes from), multiplied in the order they appear."""
     x = {}
     if p.keep:
         m["changed"] = match(p.keep, routes)[1]
         x["keep"] = 1 + KEEP * m["changed"]
     if p.min_cover and "covered" in m:
         x["cover"] = 1 + COVER_SHORT * max(0.0, p.min_cover - m["covered"]) / p.min_cover
+    if len(p.towns) > 1:
+        m["apart"] = apart(p, routes)
+        x["towns"] = 1 + COVER_SHORT * m["apart"]
     if p.min_route_min:
-        x["short"] = 1 + SHORT * sum(t < p.min_route_min for t in m["route_min"])
+        x["short"] = 1 + SHORT * _stubs(p, routes, m)
     if p.rest_end is not None:
         x["ends"] = 1 + REST_END * sum((not p.rest_end[r[0]]) + (not p.rest_end[r[-1]]) for r in routes)
     if p.max_km and m["total_km"] > p.max_km:
         x["km"] = 1 + (m["total_km"] - p.max_km) / p.max_km
     if p.max_route_min:
-        x["cap"] = 1 + sum(max(0.0, t - p.max_route_min) for t in m["route_min"] + m["route_min_back"]) / p.max_route_min
+        x["cap"] = 1 + _late(p, routes, m) / p.max_route_min
     if p.max_detour:  # crooked routes: every minute beyond max_detour x the quickest drive between the route's two ends
         if "_quick" not in p.__dict__:  # once per problem: its stop graph never changes
             p._quick = quickest(p)[0]
@@ -352,9 +430,10 @@ def _violations(p, routes, m):
          "cover": max(0.0, p.min_cover - m.get("covered", 0.0)) / p.min_cover if p.min_cover else 0.0,
          "vh": m.get("over_vh", 0.0) / p.budget_vh if p.budget_vh else 0.0,
          "km": m.get("over_km", 0.0) / p.budget_km if p.budget_km else 0.0,
-         "short": sum(t < p.min_route_min for t in m["route_min"]) / nr if p.min_route_min else 0.0,
-         "cap": sum(max(0.0, t - p.max_route_min) for t in m["route_min"] + m["route_min_back"]) / (p.max_route_min * nr)
-         if p.max_route_min else 0.0,
+         "towns": m.get("apart", 0.0),
+         "short": _stubs(p, routes, m) / nr if p.min_route_min else 0.0,
+         "forks": sum(_forks(p, r) for r in routes) / nr,
+         "cap": _late(p, routes, m) / (p.max_route_min * nr) if p.max_route_min else 0.0,
          "ends": sum((not p.rest_end[r[0]]) + (not p.rest_end[r[-1]]) for r in routes) / (2 * nr)
          if p.rest_end is not None else 0.0}
     m["violations"], m["violation"] = v, float(sum(v.values()))
@@ -790,6 +869,31 @@ if __name__ == "__main__":
     turned = Problem(time=line, od=od, xy=p.xy, uturn=frozenset({(0, 1, 2)}))
     assert evaluate(turned, [[0, 1, 2, 3]])["route_min"] == [6.0 + UTURN_MIN]
     assert evaluate(turned, [[0, 1, 2, 3]])["att"] > evaluate(p, [[0, 1, 2, 3]])["att"]
+    stub = [evaluate(replace(turned, min_route_min=t), [[0, 1, 2, 3]])["violations"]["short"] for t in (6.0, 7.0)]
+    assert stub == [0, 1], stub  # 6 min of driving stays 6 min: the U-turn's 10 do not make it a 7-min route
+    km = np.array([[0, .5, .9, 9], [.5, 0, 2, 9], [.9, 2, 0, .5], [9, 9, .5, 0]])
+    tee = replace(p, km=km, dead=frozenset({(0, 1, 2), (2, 1, 0), (1, 2, 3), (3, 2, 1)}))
+    # from the end at 0 into 1 and back out: a fork; in and out of 1 on a long way through, or an end next to a through stop: none
+    assert [_forks(tee, r) for r in ([0, 1, 2], [2, 1, 0], [0, 1, 2, 3], [0, 1], [1, 2, 0], [0, 2, 1])] == [1, 1, 2, 0, 0, 0]
+    assert evaluate(tee, [[0, 1, 2]])["violations"]["forks"] == 1 and evaluate(p, [[0, 1, 2]])["violations"]["forks"] == 0
+
+    # every pair of towns joined with at most max_transfers changes: one route of three pairs, a change at 1, one change too many
+    town = Problem(time=line, od=od, xy=p.xy, max_transfers=1, towns=((0,), (1,), (3,)))
+    left = [round(evaluate(town, rs)["violations"]["towns"] * 3) for rs in ([[0, 1]], [[0, 1], [1, 2, 3]], hops)]
+    assert left == [2, 0, 1] and evaluate(town, [])["violations"]["towns"] == 1, left
+    far = np.full((5, 5), inf)  # ends at 0, 3 and 4; 90 min from 0 to 3 without one: no route within 50 min could run it
+    for i, t in enumerate((30, 30, 30, 20)):
+        far[i, i + 1] = far[i + 1, i] = t
+    lone = Problem(time=far, od=np.ones((5, 5)) - np.eye(5), xy=np.zeros((5, 2)), max_route_min=50, towns=((0,), (4,)),
+                   rest_end=np.isin(np.arange(5), [0, 3, 4]))
+    assert _remote(lone).sum() == 6 and evaluate(lone, [[0, 1, 2, 3, 4]])["violation"] == 0  # 110 min, 20 of them counted
+    assert evaluate(replace(lone, towns=()), [[0, 1, 2, 3, 4]])["violations"]["cap"] == 120 / 50  # nothing to join: the cap is the cap
+    slow = replace(lone, rest_end=np.ones(5, bool), towns=((0,), (3,), (4,)), town_min=(90, 0, 0))  # no link is too long, the way
+    # from town 0 to the next is: it may take its 90 min; a longer one, one that joins nothing and other towns' routes may not
+    over = [evaluate(slow, [r])["violations"]["cap"] * 50 for r in ([0, 1, 2, 3], [0, 1, 2, 3, 4], [0, 1, 2], [1, 2, 3, 4])]
+    assert np.allclose(over, [0, 40, 20, 60]), over
+    each = [evaluate(replace(x, headways=HEADWAYS), [[0, 1, 2, 3, 4], [3, 4]])["headway"] for x in (lone, replace(lone, towns=()))]
+    assert each == [[FAR_HEADWAY, 30], [60, 30]], each  # the far town's bus may run every two hours, no other one
 
     km8 = np.where(np.isfinite(line), 8.0, inf)  # 8 km links
     cat = Problem(time=line, od=od, xy=p.xy, km=km8, headways=HEADWAYS)
@@ -891,7 +995,7 @@ if __name__ == "__main__":
     day.keep = ()
     # Golden test (plan.md T-A6): one toy every rule of the score touches: periods, riders with and without a vehicle,
     # express links and the walks they cost, the coverage floor, buses over budget, short routes, ends away from a rest
-    # place, the time cap, a hub. Any change to how evaluate() scores moves this number: bump SCORE_VERSION, set GOLDEN.
+    # place, the time cap, a hub, towns to join. Any change to how evaluate() scores moves this number: bump SCORE_VERSION, set GOLDEN.
     t6, n6 = np.full((6, 6), inf), round(10 / DWELL_MIN)  # stops between key stops: 10 min of dwell whatever DWELL_MIN is
     for i6 in range(5):
         t6[i6, i6 + 1] = t6[i6 + 1, i6] = 8 + DWELL_MIN * n6  # 9 km links, n6 stops between the key stops (20 at 30 s)
@@ -905,13 +1009,15 @@ if __name__ == "__main__":
                    captive_k=np.stack([od6 * 0.12, od6 * 0.08]), cover_cells=csr_matrix(np.eye(11)),
                    cover_pop=np.r_[np.full(6, 100.0), np.full(5, 400.0)], cover_links=np.array([[i6, i6 + 1] for i6 in range(5)]),
                    min_cover=2200.0, hubs=np.isin(np.arange(6), [2]), rest_min=np.array([0, 10, 0, 0, 0, 0.0]),
-                   rest_end=~np.isin(np.arange(6), [1]), max_route_min=50, min_route_min=20, max_detour=1.5)
+                   rest_end=~np.isin(np.arange(6), [1]), max_route_min=50, min_route_min=20, max_detour=1.5,
+                   towns=((0,), (3,), (5,)))
     long, few = [[0, 1, 2, 3, 4, 5], [1, 2]], [[0, 1, 2], [2, 3]]
     gm, gf = evaluate(gold, long), evaluate(gold, few)  # express down to the floor; far under it
     budgeted = replace(gold, must_run=(True, False), budget_vh=60.0, budget_km=2000.0)  # equal resources, night optional
     gb = evaluate(budgeted, long)
     assert any(gm["express"][0]) and gm["covered"] >= gold.min_cover > gf["covered"] and gf["penalties"]["cover"] > 1, gm
     assert gm["over"] and all(gm["penalties"][k] > 1 for k in ("fleet", "short", "ends", "cap")), gm["penalties"]
+    assert gm["penalties"]["towns"] == 1 < gf["penalties"]["towns"], gf["penalties"]  # no route of `few` reaches stop 5
     assert None in sum(gb["periods"], []) and (gb["over_vh"] or gb["vh_day"] <= 60) and gb["violations"]["fleet"], gb
     golden = gm["score"] + gf["score"] + gb["score"]
     assert GOLDEN is not None and abs(golden / GOLDEN - 1) < 1e-9, \

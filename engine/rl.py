@@ -70,7 +70,8 @@ class Graph:
     def __init__(self, p, n_routes, locked=()):
         n = self.n = len(p.od)
         D, self.pred = routes.quickest(p)
-        self.p, self.R, self.locked = p, n_routes, [list(r) for r in locked]
+        self.p, self.R = p, n_routes
+        self.lock(locked)
         U = np.zeros((n, n, n), bool)
         for a, b, c in p.uturn:
             U[a, b, c] = True
@@ -115,6 +116,7 @@ class Graph:
         self.dem, self.tot = f(dem), f(tot)
         self.on, self.U, self.first, self.hops = torch.from_numpy(on), torch.from_numpy(U), torch.from_numpy(first), torch.from_numpy(hops)
         self.minutes = f(np.where(np.isfinite(D), D + UTURN_MIN * turns, np.inf))
+        self.turning = f(UTURN_MIN * turns)  # the U-turns in them: they never help a route reach min_route_min (sim._stubs)
         fits = (self.hops > 0) & (self.hops + 1 <= p.max_len)
         if p.max_route_min:
             fits &= self.minutes <= p.max_route_min
@@ -128,6 +130,13 @@ class Graph:
                                     np.broadcast_to(city, (n, len(city)))]))
 
 
+    def lock(self, have, rng=None):
+        """Every route set on this city starts from the routes `have`, plus the ones that join the main towns they leave
+        apart (routes.backbone): the policy draws the rest."""
+        have = [list(r) for r in have]
+        self.locked = have + routes.backbone(self.p, have, rng)[:self.R - len(have)]
+
+
 class Rollouts:
     """k route sets under construction on one city, stepped together, after G's locked routes."""
 
@@ -137,7 +146,7 @@ class Rollouts:
         self.direct = torch.zeros(k, n, n, dtype=torch.bool)  # stop pairs one route already connects
         self.covered, self.inroute = torch.zeros(k, n, dtype=torch.bool), torch.zeros(k, n, dtype=torch.bool)
         self.end, self.prev = torch.full((k,), -1), torch.full((k,), -1)
-        self.stops, self.mins = torch.zeros(k), torch.zeros(k)
+        self.stops, self.mins, self.turned = torch.zeros(k), torch.zeros(k), torch.zeros(k)  # turned: U-turn minutes in mins
         self.meet, self.spent = torch.zeros(k, n), torch.zeros(k)  # routes at each stop (3 make a hub); finished routes' bus-minutes
         self.done = torch.full((k,), len(given))
         self.sets, self.cur = [[list(r) for r in given] for _ in range(k)], [[] for _ in range(k)]
@@ -168,7 +177,7 @@ class Rollouts:
             f = G.first[e]
             ok &= ~(G.U[pv.clamp(min=0)[:, None], e[:, None], f.clamp(min=0)] & (pv >= 0)[:, None])  # no U-turn at e
             m[r, :n] = ok
-            m[r, n] = ((self.stops[r] >= p.min_len) & G.ends[e] & (self.mins[r] >= p.min_route_min)) | ~ok.any(1)  # stuck: act cuts it back
+            m[r, n] = ((self.stops[r] >= p.min_len) & G.ends[e] & (self.mins[r] - self.turned[r] >= p.min_route_min)) | ~ok.any(1)  # stuck: act cuts it back
         m[~self.alive] = False
         m[~self.alive, n] = True
         return m
@@ -200,7 +209,7 @@ class Rollouts:
             s, e = int(a[i]), int(self.end[i])
             if e < 0:  # a new route starts here
                 self.cur[i] = [s]
-                self.inroute[i, s], self.end[i], self.stops[i], self.mins[i] = True, s, 1, 0
+                self.inroute[i, s], self.end[i], self.stops[i], self.mins[i], self.turned[i] = True, s, 1, 0, 0
             elif s == n:  # the route ends
                 self.sets[i].append(routes.settle(G.p, self.cur[i]))  # one that got stuck: back to its last place to end
                 self.covered[i, self.cur[i]], self.inroute[i] = True, False
@@ -216,6 +225,7 @@ class Rollouts:
                 self.end[i], self.prev[i] = s, self.cur[i][-2]
                 self.stops[i] += len(leg)
                 self.mins[i] += G.minutes[e, s]
+                self.turned[i] += G.turning[e, s]
 
 
 class Layer(nn.Module):
@@ -312,10 +322,10 @@ def replay(G, acts):
 
 @torch.no_grad()
 def polish(net, G, key, rs, acts, moves, gen, rng, k=16):
-    """plan.md T-C5: `moves` destroy-and-repair moves (search.lns, T-B2) on one design of G (a training map: no locked
-    routes): drop 1-3 routes, the policy redraws them around the rest (k tries), the best try stays when it beats the
-    design. A route's rules read only that route, so each route keeps the decisions that drew it and the result replays
-    as it is (no guessing a trace from stops). rs, acts: the design's routes and decisions, in the same order.
+    """plan.md T-C5: `moves` destroy-and-repair moves (search.lns, T-B2) on one design of G: drop 1-3 routes, the policy
+    redraws them around the rest (k tries), the best try stays when it beats the design. A route's rules read only that
+    route, so each route keeps the decisions that drew it and the result replays as it is (no guessing a trace from
+    stops). rs, acts: the design's routes (G's locked ones, which stay, left out) and decisions, in the same order.
     -> (key, decisions, repairs) when a move won, else None. repairs: each winning move's decisions where they were made
     (the kept routes locked), the ones to imitate. Never imitate the result replayed from scratch: a kept route after a
     dropped one is then drawn after other routes than it was, and copying that made the brain worse (night 2026-12-14)."""
@@ -324,14 +334,14 @@ def polish(net, G, key, rs, acts, moves, gen, rng, k=16):
     for _ in range(moves):
         drop = set(rng.choice(len(rts), int(rng.integers(1, min(3, len(rts)) + 1)), replace=False).tolist())
         kept = [x for j, x in enumerate(rts) if j not in drop]
-        g.locked = [r for r, _ in kept]
+        g.locked = G.locked + [r for r, _ in kept]
         sets, trace = rollout(net, g, k, gen=gen, H=H)
         keys = [sim.key(evaluate(G.p, x)) for x in sets]
         c = min(range(k), key=keys.__getitem__)
         if keys[c] < key:  # ponytail: random routes to drop; search.lns's least-used-per-bus pick if moves rarely win
             key, rep = keys[c], single(trace, c)
             reps += rep
-            rts = kept + list(zip(sets[c][len(kept):], cut([int(t[3]) for t in rep])))
+            rts = kept + list(zip(sets[c][len(g.locked):], cut([int(t[3]) for t in rep])))
     return (key, [int(a) for _, x in rts for a in x], reps) if reps else None
 
 
@@ -592,7 +602,7 @@ def _worker(rank, net, stop, lr, k, seed, threads, steps, evals, maps, archive, 
         sets, trace = rollout(net, G, k, gen=gen)
         keys = [sim.key(evaluate(G.p, rs)) for rs in sets]
         b = min(range(k), key=keys.__getitem__)
-        key, tr, rs = keys[b], single(trace, b), sets[b]
+        key, tr, rs = keys[b], single(trace, b), sets[b][len(G.locked):]
         old = archive.get(i) if i is not None else None
         again = None if old is None or key < tuple(old[0]) else replay(G, old[1])
         if again:  # the archive's design is no worse: it is the one to polish and imitate
