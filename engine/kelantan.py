@@ -25,6 +25,7 @@ import re
 import shutil
 import urllib.request
 from collections import Counter, defaultdict
+from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -36,7 +37,7 @@ from scipy.sparse.csgraph import connected_components, dijkstra
 from scipy.spatial import cKDTree
 
 import routes
-from sim import DWELL_MIN, HEADWAYS, Problem, evaluate
+from sim import DWELL_MIN, FORK_KM, HEADWAYS, UTURN_MIN, Problem, _forks, evaluate
 
 CACHE = Path(__file__).resolve().parent / "cache"
 BOX = (101.2, 4.4, 102.8, 6.4)  # lng/lat box around Kelantan
@@ -57,6 +58,7 @@ ROADS = {
     "secondary": (45.8, True), "secondary_link": (26.9, False),
     "tertiary": (43.4, True), "tertiary_link": (24.4, False),
 }
+ACROSS_M = 60      # a stop pair: how far across a dual road the stop for the other direction may be (calibration knob)
 JUNCTION_M = 30    # stops stay this far from junctions, roundabouts, bridges, tunnels and ramps
 WALK_M = 500       # people within this distance of a stop count as covered
 WALK_MIN_PER_KM = 17  # walking 4.5 km/h on streets about 1.3x longer than the straight line
@@ -164,6 +166,8 @@ NOT_STATIONS = ((5.83604, 102.40808),   # "stasyen kerata sewa", Pasir Puteh: a 
                 (6.11878, 102.19757),   # Wakaf Bharu: a roadside shelter by a school
                 (5.76556, 102.22069),   # Machang: a taxi waiting area
                 (5.76417, 102.21507))   # "Terminal Bas Ekspres Machang (Lama)": shops and parking (less certain)
+# OSM's point is the middle of the airfield, on the runway: the airport's trips start at the terminal (2026-12-19).
+DOORS = {"Lapangan Terbang Sultan Ismail Petra": (6.16993, 102.29284)}
 # Not rest places: no room for a bus to wait, or not for one to use (owner's hand check, 2026-12-02; row numbers of
 # results/rest-places-check.csv). rests() drops them; places() keeps them, so demand does not change. (lat, lng)
 NOT_RESTS = (
@@ -432,6 +436,8 @@ def places():
         f.write_text(json.dumps(rows))
     rows = [x for x in json.loads(f.read_text()) if not (x["kind"] == "bus_station" and any(
         abs(x["lat"] - a) < 1e-4 and abs(x["lng"] - b) < 1e-4 for a, b in NOT_STATIONS))]  # within ~11 m
+    for x in rows:
+        x["lat"], x["lng"] = DOORS.get(x["name"], (x["lat"], x["lng"]))
     R = roads()
     for name, (lat, lng, _) in GATEWAYS.items():
         v = cKDTree(R["P"]).query(_m([lat], [lng]))[1][0]
@@ -496,6 +502,16 @@ def districts():
         f.write_text(d[d.representative_point().within(boundary())][["name", "geometry"]].to_json())
     d = gpd.read_file(f)
     return gpd.GeoDataFrame({"key": [ALIASES.get(_district(x), _district(x)) for x in d["name"]]}, geometry=d.geometry)
+
+
+@lru_cache
+def main_towns():
+    """The main town of each district (jajahan): the OSM city or town that has its name. -> [[name, lat, lng]]"""
+    f = CACHE / "towns.json"
+    if not f.exists():
+        g, keys = _osm("points", "place IN ('city', 'town')"), set(districts().key)
+        f.write_text(json.dumps([[n, q.y, q.x] for n, q in zip(g["name"], g.geometry) if str(n).lower() in keys and boundary().contains(q)]))
+    return json.loads(f.read_text())
 
 
 @lru_cache
@@ -726,6 +742,26 @@ def road_stops(R, nodes, mids, bP, bpop, rad, bbox):
     return np.array(out, int)
 
 
+def sides(R, nodes):
+    """Both sides of the road at each key stop, (K, 2) road nodes: itself and, where its road runs one way there (one
+    carriageway of a dual road), the nearest node of the same road class within ACROSS_M that runs the other way. Itself twice
+    on a two-way road, on a one-way street with no road back beside it, or where another key stop already has that node."""
+    G, P = R["G"], R["P"]
+    one = np.flatnonzero(G.minimum(G.T).getnnz(1) == 0)  # nodes no bus passes both ways
+    to = G.indices[G.indptr[one]]  # the first node after each
+    head = (P[to] - P[one]) / np.maximum(np.linalg.norm(P[to] - P[one], axis=1), 1e-9)[:, None]
+    at, tree, out, taken = {int(v): i for i, v in enumerate(one)}, cKDTree(P[one]), np.column_stack([nodes, nodes]), set(map(int, nodes))
+    for k, v in enumerate(nodes):
+        if int(v) in at:
+            dd, oo = tree.query(P[v], k=min(60, len(one)), distance_upper_bound=ACROSS_M)
+            w = next((int(one[i]) for i in oo[np.isfinite(dd)] if head[i] @ head[at[int(v)]] < -0.8
+                      and R["node_cls"][one[i]] == R["node_cls"][v] and int(one[i]) not in taken), None)
+            if w is not None:
+                out[k, 1] = w
+                taken.add(w)
+    return out
+
+
 def build(bbox, n_stops=60, forced=(), locked=(), headways=HEADWAYS, max_buses=0, max_km=0.0, max_route_min=0.0, spots=None,
           budget_vh=0.0, budget_km=0.0, must_run=MUST_RUN):
     """Stop graph for bbox = (south, west, north, east).
@@ -781,6 +817,11 @@ def build(bbox, n_stops=60, forced=(), locked=(), headways=HEADWAYS, max_buses=0
     if ECRL_ON:  # a key stop at each station in view, so a route can go there (whether one does is the AI's call):
         # homes and places alone put the nearest key stop 1.7 and 2.4 km off
         pick = np.r_[pick, cand[tree.query(plP[np.array([x["name"] in ECRL for x in pl], bool)])[1]]]
+    # And one in the centre of each main town that has none within a walk, so that a bus can join it to the others (step 8):
+    # placed by trips alone, the nearest key stop to Gua Musang's centre was 2.2 km off (2026-12-19).
+    tP = [x[1:] for x in main_towns() if s <= x[1] <= n and w <= x[2] <= e]
+    tP = _m([x for x, _ in tP], [x for _, x in tP]).reshape(-1, 2)
+    pick = np.r_[pick, cand[tree.query(tP[cKDTree(R["P"][pick]).query(tP)[0] > STOP_M[1]])[1]]]
     nodes = pick[np.sort(np.unique(pick, return_index=True)[1])]
     K, N = len(nodes), len(R["lat"])
     zone_of = np.full(N, -1)
@@ -790,12 +831,13 @@ def build(bbox, n_stops=60, forced=(), locked=(), headways=HEADWAYS, max_buses=0
     town = (hpop / 0.74)[cKDTree(hP).query(bP)[1]] >= TOWN_PER_KM2  # H3 hexagons: 0.74 km2
 
     def graph(nodes):
-        """Steps 2-3 for these key stops -> (T, paths, mids, km)."""
-        K = len(nodes)
+        """Steps 2-3 for these key stops -> (T, paths, mids, km, uturn, dead). A key stop on a dual road is a pair of stops, one
+        on each side (sides()): every drive starts and ends at the quicker one."""
+        K, two = len(nodes), sides(R, nodes)
         zone_of = np.full(N, -1)
-        zone_of[nodes] = np.arange(K)
+        zone_of[two] = np.arange(K)[:, None]
         # 2. Neighbouring key stops (their road catchments touch) and the road between them.
-        _, _, src = dijkstra(R["G"], indices=nodes, min_only=True, return_predecessors=True, limit=60)
+        _, _, src = dijkstra(R["G"], indices=np.unique(two), min_only=True, return_predecessors=True, limit=60)
         cell = np.where(src >= 0, zone_of[np.maximum(src, 0)], -1)
         cu, cv = cell[R["u"]], cell[R["v"]]
         ok = (cu >= 0) & (cv >= 0) & (cu != cv)
@@ -803,18 +845,32 @@ def build(bbox, n_stops=60, forced=(), locked=(), headways=HEADWAYS, max_buses=0
         for a, b in np.unique(np.sort(np.column_stack([cu[ok], cv[ok]]), 1), axis=0):
             nb[a].add(b)
             nb[b].add(a)
-        T, paths = np.full((K, K), np.inf), {}
+        D, paths = np.full((K, 2, K, 2), np.inf), {}  # minutes from each side of a to each side of b
         for a in range(K):
-            dist, pred = dijkstra(R["G"], indices=nodes[a], return_predecessors=True, limit=120)
-            T[a] = dist[nodes]
+            dist, pred = dijkstra(R["G"], indices=two[a], return_predecessors=True, limit=120)
+            D[a] = dist[:, two]
             # Neighbours and neighbours-of-neighbours: a key stop on a side road must not force a detour into it.
             for b in {c for x in nb[a] | {a} for c in nb[x]}:
-                if b > a and np.isfinite(dist[nodes[b]]):
-                    pth = [nodes[b]]
-                    while pth[-1] != nodes[a]:
-                        pth.append(pred[pth[-1]])
+                if b > a and np.isfinite(D[a, :, b]).any():
+                    i, j = np.unravel_index(np.argmin(D[a, :, b]), (2, 2))
+                    pth = [two[b, j]]
+                    while pth[-1] != two[a, i]:
+                        pth.append(pred[i, pth[-1]])
                     if not (zone_of[pth[1:-1]] >= 0).any():  # passing another key stop: a-x-b is the real link
                         paths[a, b] = np.array(pth[::-1])
+        T = D.min((1, 3))
+        # Key stops are mid-block: leaving towards c by the same road node it arrived on from a is a U-turn at b. On one
+        # carriageway every bus does that, so there it is a U-turn where changing sides at b costs real minutes; with no
+        # other side the way round is already in the drive time.
+        exits = defaultdict(list)  # key stop -> (neighbour, first road node towards it)
+        for (a, b), pth in paths.items():
+            exits[a].append((b, pth[1]))
+            exits[b].append((a, pth[-2]))
+        into, out = D.min(1), D.min(3)  # a -> each side of b; each side of b -> c
+        cross = lambda a, b, c: (into[a, b] + out[b, :, c]).min() - T[a, b] - T[b, c]  # minutes a -> b -> c adds at b
+        dual = R["G"].minimum(R["G"].T)[nodes].getnnz(1) == 0
+        uturn = frozenset((a, b, c) for b, ex in exits.items() for a, x in ex for c, y in ex if a != c and (
+            cross(a, b, c) + cross(c, b, a) >= UTURN_MIN if dual[b] else x == y))
 
         # 3. Intermediate stops along each link: on stop-able road, spaced by how many people live there.
         ptree, ppl = _people_tree()
@@ -830,27 +886,32 @@ def build(bbox, n_stops=60, forced=(), locked=(), headways=HEADWAYS, max_buses=0
                     reg.add(v)
                     mids[a, b].append(v)
                     last = cum[k]
-        return T, paths, mids, km
+        # 3b. Dead ends: from b on the bus drives back over the road it came in by (on a dual road: beside it). Only where one of
+        # the two links is short, all that sim._forks asks.
+        way = {k: R["P"][q] for (a, b), pth in paths.items() for k, q in (((a, b), pth), ((b, a), pth[::-1]))}
 
-    T, paths, mids, km = graph(nodes)
+        def back(a, b, c):
+            on = shapely.distance(shapely.points(way[b, c]), shapely.linestrings(way[a, b])) < ACROSS_M
+            run = way[b, c] if on.all() else way[b, c][: on.argmin()]
+            return np.hypot(*np.diff(run, axis=0).T).sum() > 2 * ACROSS_M  # not just a sharp bend
+
+        dead = frozenset(t for b, ex in exits.items() for a, _ in ex for c, _ in ex if a < c and min(km[a, b], km[b, c]) < FORK_KM
+                         and back(a, b, c) and back(c, b, a) for t in ((a, b, c), (c, b, a)))
+        return T, paths, mids, km, uturn, dead
+
+    T, paths, mids, km, uturn, dead = graph(nodes)
     # 2b. Road stops: a populated road no link comes near (a road beside a quicker one, e.g. Jalan Pintu Geng) gets key
     # stops, so links run along it; the graph is then drawn again. Not part of `spots`: the same spots give the same ones.
     extra = road_stops(R, nodes, mids, bP, bpop, np.where(town, *STOP_M), bbox)
     if len(extra):
         nodes = np.r_[nodes, extra]
         K = len(nodes)
-        T, paths, mids, km = graph(nodes)
+        T, paths, mids, km, uturn, dead = graph(nodes)
 
     time, n_mid = np.full((K, K), np.inf), np.zeros((K, K), int)
     for (a, b), m in mids.items():
         time[a, b], time[b, a] = T[a, b] + DWELL_MIN * len(m), T[b, a] + DWELL_MIN * len(m)
         n_mid[a, b] = n_mid[b, a] = len(m)
-    # Key stops are mid-block: leaving towards c by the same road node it arrived on from a is a U-turn at b.
-    exits = defaultdict(list)  # key stop -> (neighbour, first road node towards it)
-    for (a, b), pth in paths.items():
-        exits[a].append((b, pth[1]))
-        exits[b].append((a, pth[-2]))
-    uturn = frozenset((a, b, c) for b, ex in exits.items() for a, x in ex for c, y in ex if a != c and x == y)
 
     zP = R["P"][nodes]
     zpop = np.bincount(cKDTree(zP).query(bP)[1], weights=bpop, minlength=K)
@@ -875,13 +936,20 @@ def build(bbox, n_stops=60, forced=(), locked=(), headways=HEADWAYS, max_buses=0
     res = np.maximum(np.bincount(wz, weights=wpop, minlength=K), 1e-9)
     walk, walk_save = walk / res, walk_save / res[:, None]
 
-    # 4. Trips: the state's person trips (demand()) whose demand zones both lie in view, between the key stops nearest
-    # them; a trip within one key stop's area is a walk or a local hop, not a bus trip. Who of them rides is sim.py's
+    # 4. Trips: the state's person trips (demand()) whose demand zones both lie in view, each zone's shared over the key stops
+    # its trip ends (the walkers) are nearest to; a trip within one demand zone or one key stop's area is a walk or a local
+    # hop, not a bus trip. Before 2026-12-20 a whole zone went to the stop nearest its centre: the ECRL station's trips to one
+    # 494 m off, with a key stop at its door. ponytail: one share a zone for every purpose and period, so a stop's daily total
+    # is right but its homes and its shops send trips to the same places; shares by purpose need demand() to keep them apart.
+    # Who of them rides is sim.py's
     # (score v3). A planner stop's own "demand" (the trips a day it makes, e.g. a new housing estate) goes to and from the
     # residents around it as visits would; before 2026-10-29 it was read as residents.
     dz = np.flatnonzero((dP >= _m([s], [w])[0]).all(1) & (dP <= _m([n], [e])[0]).all(1))
-    M = csr_matrix((np.ones(len(dz)), (cKDTree(zP).query(dP[dz])[1], np.arange(len(dz)))), shape=(K, len(dz)))
-    od, cap = (np.stack([(M @ (M @ x[np.ix_(dz, dz)]).T).T for x in X]).astype(float) for X in (dod, dcap))  # per period
+    ends = np.r_[wpop, np.full(len(dP), 1e-9)]  # each centre counts a hair: a zone with no walker in view goes to its nearest stop
+    M = csr_matrix((ends, (np.r_[wz, cKDTree(zP).query(dP)[1]], np.r_[cKDTree(dP).query(wP)[1], np.arange(len(dP))])), shape=(K, len(dP)))[:, dz]
+    M = csr_matrix(M / M.sum(0))
+    between = ~np.eye(len(dz), dtype=bool)
+    od, cap = (np.stack([(M @ (M @ (x[np.ix_(dz, dz)] * between)).T).T for x in X]).astype(float) for X in (dod, dcap))  # per period
     od[:, np.arange(K), np.arange(K)] = cap[:, np.arange(K), np.arange(K)] = 0
     for z, d in zip(planner_zone[: len(forced)], [float(x.get("demand", 0)) for x in forced]):
         g = zpop * np.exp(-beta["other"] * np.where(np.isfinite(T[:, z]), T[:, z], np.inf))
@@ -921,7 +989,7 @@ def build(bbox, n_stops=60, forced=(), locked=(), headways=HEADWAYS, max_buses=0
     p = Problem(time=time, od=od.sum(0), xy=np.column_stack([R["lng"][nodes], R["lat"][nodes]]), km=km, min_len=2, max_len=15,
                 headways=tuple(headways), mids=n_mid, walk=walk, walk_save=walk_save, walk_weight=WALK_WEIGHT, vot=VOT_RM_H / 60, unserved_cost=UNSERVED_RM,
                 transfer_min=TRANSFER_MIN, max_transfers=MAX_TRANSFERS, service_hours=sum(b - a for _, a, b in PERIODS),
-                max_buses=max_buses, max_km=max_km, max_route_min=max_route_min, min_route_min=MIN_ROUTE_MIN, max_detour=MAX_DETOUR, uturn=uturn,
+                max_buses=max_buses, max_km=max_km, max_route_min=max_route_min, min_route_min=MIN_ROUTE_MIN, max_detour=MAX_DETOUR, uturn=uturn, dead=dead,
                 od_captive=cap.sum(0), asc=_asc(), budget=max_buses or BUSES, cover_cells=cover_cells,
                 cover_pop=np.array(list(cells.values())), cover_links=np.array(links, int).reshape(-1, 2),
                 cover_weight=COVER_WEIGHT, min_cover=MIN_COVER * float(bpop.sum()), period_h=tuple(b - a for _, a, b in PERIODS), od_k=od, captive_k=cap,
@@ -929,6 +997,20 @@ def build(bbox, n_stops=60, forced=(), locked=(), headways=HEADWAYS, max_buses=0
     p.budget_vh, p.budget_km, p.must_run = float(budget_vh), float(budget_km), tuple(must_run)
     road = np.where(np.isfinite(T), T, routes.quickest(p)[0])  # T stops at 120 min; beyond, the bus's own quickest
     p.drive = CAR_FACTOR * road + 2 * DRIVE_ACCESS_MIN
+
+    # 8. The main towns in view (one a district), which the network must join (sim.apart): the key stops a person in the
+    # town centre can walk to, so a bus has to enter the town (the nearest one within twice that where there is none).
+    # Only towns that roads in view join.
+    part = connected_components(csr_matrix(np.isfinite(time)), connection="strong")[1]
+    near = {n: np.hypot(*(zP - _m([lat], [lng])).T) for n, lat, lng in main_towns()}
+    near = {n: np.flatnonzero(d <= max(STOP_M[1], d.min())) for n, d in near.items() if d.min() <= 2 * STOP_M[1]}
+    most = Counter(part[g[0]] for g in near.values()).most_common(1)
+    near = {n: [int(x) for x in g if part[x] == most[0][0]] for n, g in near.items()}
+    p.towns = tuple(tuple(g) for g in near.values() if g)
+    if len(p.towns) > 1 and max_route_min:  # each town's quickest route to another, where that is over the cap (Jeli: 94 min)
+        _, mins, on, _ = routes._joiners(replace(p, max_route_min=0.0))
+        quick = [float(mins[x > 0].min(initial=np.inf)) for x in on]
+        p.town_min = tuple(t if max_route_min < t < np.inf else 0.0 for t in quick)
 
     # Planner routes: consecutive locked stops joined by the quickest stop-graph path.
     _, pred = routes.quickest(p)
@@ -989,7 +1071,8 @@ def describe(p, net, rs, express=None):
             pth, mid = net["paths"][min(a, b), max(a, b)], net["mids"][min(a, b), max(a, b)]
             if a > b:
                 pth, mid = pth[::-1], mid[::-1]
-            line += np.column_stack([R["lat"][pth], R["lng"][pth]]).round(6).tolist()[1 if line else 0:]
+            pts = np.column_stack([R["lat"][pth], R["lng"][pth]]).round(6).tolist()
+            line += pts[1:] if line and line[-1] == pts[0] else pts  # a dual road's two sides are two points
             seq += [stop(int(v)) for v in mid if not (express and express[i][k])] + [stop(int(nodes[b]), b)]
         for x in seq:
             if i not in x["routes"]:
@@ -1116,10 +1199,12 @@ if __name__ == "__main__":
     osm = sum(kinds[k] for k in REST_KINDS) + len(json.loads((CACHE / "parks.json").read_text()))
     assert n == osm - len(NOT_RESTS) + len(NEW_RESTS), (n, osm)  # each entry drops exactly one
     assert kinds["rail"] >= 20 and kinds["airport"] >= 1 and kinds["gateway"] == len(GATEWAYS), kinds
+    assert {x["name"]: (x["lat"], x["lng"]) for x in places() if x["name"] in DOORS} == DOORS, "the airport is its terminal"
     ecrl = [x["trips"] for x in places() if x["name"] in ECRL]
     assert ecrl == ([float(t) for *_, t in ECRL.values()] if ECRL_ON else []), "the ECRL stations unless LAJU_ECRL=0"
     assert all(abs(sum(o) - 1) < 1e-9 and abs(sum(b) - 1) < 1e-9 and len(o) == len(b) == len(PERIODS)
                for _, _, o, b in PURPOSES.values()), "period shares"
+    assert sorted(x[0].lower() for x in main_towns()) == sorted(districts().key), "one main town a district (jajahan)"
     dP, dpop, T = zones()
     trips, captive, beta, *_ = demand()
     trips = trips.sum(0)  # the day's, all periods
@@ -1128,9 +1213,38 @@ if __name__ == "__main__":
           f"{far:.0%} over a 30-min drive; beta per purpose {({k: round(v, 3) for k, v in beta.items()})}; places {dict(kinds)}")
     assert far < 0.25, "trips stay mostly short (63% took over a 30-min drive before 2026-10-29)"
 
+    # A dual road's stop is a pair: Jalan Tuan Guru Nik Abdul Aziz, where every bus back had to loop round (2026-12-19).
+    v = np.flatnonzero(R["stop_ok"])[cKDTree(R["P"][R["stop_ok"]]).query(_m([6.1020], [102.2400]))[1]]
+    one, other = sides(R, v)[0]
+    back = lambda x: R["G"][x].indices[0]
+    assert one != other and np.hypot(*(R["P"][one] - R["P"][other])) <= ACROSS_M, (one, other)
+    assert (R["P"][back(one)] - R["P"][one]) @ (R["P"][back(other)] - R["P"][other]) < 0, "the pair runs both ways"
+    two = sides(R, np.array([one, other]))
+    assert two[0, 1] != other and two[1, 1] != one and two[0, 1] != two[1, 1], "two key stops never share a side"
+    street = np.flatnonzero(R["stop_ok"] & (R["G"].minimum(R["G"].T).getnnz(1) == 2))[:5]
+    assert (sides(R, street) == street[:, None]).all(), "a two-way road's stop serves both directions itself"
+
+    # The whole state with fresh key stops, as the website and the training make it: every main town is on the map, and legal
+    # routes join them all (2026-12-19: only maps with an old design's key stops were tried, and the first real design cut off two).
+    w, s, e, n = boundary().bounds
+    p, net = build((s, w, n, e), n_stops=60, max_route_min=90.0)
+    bad = evaluate(p, routes.backbone(p))["violations"]
+    assert len(p.towns) == len(main_towns()) and not any(bad[x] for x in ("towns", "short", "forks", "cap", "ends")), (len(p.towns), bad)
+    print(f"whole state: {len(p.od)} key stops, {len(p.towns)} main towns, joined by {len(routes.backbone(p))} routes")
+    door, booked = cKDTree(R["P"][net["nodes"]]), p.od.sum(0) + p.od.sum(1)  # trips start and end at the stop nearest the door
+    for x, t in zip(places(), demand()[4]):
+        if x["name"] in ECRL or x["name"] == "AEON Mall Kota Bharu":
+            assert booked[door.query(_m([x["lat"]], [x["lng"]])[0])[1]] > 0.8 * t, (x["name"], "its trips are booked at another stop")
+
     forced = [{"lat": 6.1254, "lng": 102.2386, "name": "Kota Bharu Centre", "demand": 5000}]
-    p, net = build((6.0, 102.15, 6.2, 102.35), n_stops=30, forced=forced, locked=[forced + [{"lat": 6.099, "lng": 102.283}]])
+    arms = [{"lat": 6.1086, "lng": 102.2312, "name": "AEON Mall"}, {"lat": 6.1122, "lng": 102.2311, "name": "Kolej Poly-Tech MARA"}]
+    p, net = build((6.0, 102.15, 6.2, 102.35), n_stops=30, forced=forced + arms, locked=[forced + [{"lat": 6.099, "lng": 102.283}]])
+    assert _forks(p, [1, 2, 0]) == 1 and not _forks(p, net["locked"][0]), "AEON and KPTM: two arms of one junction (2026-12-19)"
     assert net["names"][0] == "Kota Bharu Centre" and net["planner_snap_m"][0] < 500
+    v, (a, b) = net["nodes"], np.array(sorted(net["mids"])).T  # no link is slower than from one side only, some far quicker
+    lone = dijkstra(R["G"], indices=v)[:, v]
+    won = np.r_[lone[a, b] - p.time[a, b], lone[b, a] - p.time[b, a]] + DWELL_MIN * np.tile([len(net["mids"][x]) for x in zip(a, b)], 2)
+    assert won.min() > -1e-6 and won.max() > 1, (won.min(), won.max())
     assert net["locked"][0][0] == 0 and len(net["locked"][0]) >= 2 and routes.valid(p, net["locked"])
     rs = routes.ga(p, 6, locked=net["locked"], seconds=5)
     d = describe(p, net, rs)

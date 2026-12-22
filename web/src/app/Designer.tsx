@@ -40,6 +40,7 @@ type Metrics = {
   empty_km_day?: number; // empty runs from depots and back
   electric?: boolean[]; // an electric bus can run the route on its range plus charging in layovers
   changed?: number; // Phase 4 (2026-11-01): routes changed since training started (each 0-1)
+  apart?: number; // score v4.4 (2026-12-19): share of the pairs of main towns, one a jajahan, that no trip with 2 changes joins
 };
 // Phase 4: why a route exists (engine sim.explain); names of key stops
 type Why = {
@@ -145,7 +146,8 @@ const TABS = [
 ] as const;
 const KELANTAN: BBox = [4.5, 101.3, 6.3, 102.7]; // the whole state, as engine/server.py KELANTAN
 const STATE_NETWORK = "Kelantan network"; // the one saved run the "Kelantan network" button always opens
-const COLORS = ["#60a5fa", "#f87171", "#4ade80", "#c084fc", "#fb923c", "#22d3ee", "#f472b6", "#a3e635"];
+const COLORS = ["#60a5fa", "#f87171", "#4ade80", "#c084fc", "#fb923c", "#22d3ee", "#f472b6", "#e10069", // 16, one a route in a 16-route design:
+  "#695aff", "#c36900", "#009600", "#c300d2", "#0087b4", "#87a587", "#a569a5", "#ff3cff"]; // two buses in one colour look like one route that forks
 const CATEGORY = { shuttle: "Shuttle", local: "Local", intertown: "Inter-town" }; // engine order: sim.CATEGORIES
 const ROLE = {
   trunk: ["Trunk", "a main line: a bus every 15 min or better at its busiest"],
@@ -748,6 +750,7 @@ export default function Designer() {
             ) : (
               <p className="text-neutral-400">Cost = passenger time + bus operation + unserved trips.</p>
             )}
+            {m.apart !== undefined && <p>Main towns joined, one a jajahan (2 changes at most): {pct(1 - m.apart)} of pairs</p>}
             <p>
               2 changes {pct(m.d2)} · {n0(design.people)} people in the area · {n0(design.trips)}{" "}
               {m.riders !== undefined ? "trips/day between stops, all modes" : "bus trips/day"} modelled (DOSM {design.dosm_year} population)

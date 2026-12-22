@@ -1,6 +1,7 @@
 """Design-time search on top of the trained policy (plan.md stage 2). Lazy imports keep torch out of plain GA runs."""
 import time
 
+import numpy as np
 import torch
 
 import routes
@@ -71,8 +72,8 @@ def lns(p, n_routes, start, seconds, locked=(), seed=0, k=16, net=None, counts=N
         if counts:
             t = min(max(len(free) + rng.choice((-1, 0, 1)), max(1, counts[0] - len(locked))), counts[1] - len(locked))
             G, H = graph(len(locked) + t)
-        G.locked = locked + kept
-        cand = min(((sim.key(m), rs, m) for rs in rl.rollout(net, G, 1 if t == len(kept) else k, gen=gen, H=H)[0]
+        G.lock(locked + kept, np.random.default_rng(rng.randrange(1 << 32)))  # and joins the towns a dropped route joined
+        cand = min(((sim.key(m), rs, m) for rs in rl.rollout(net, G, 1 if len(G.locked) == G.R else k, gen=gen, H=H)[0]
                     for m in [sim.evaluate(p, rs)]), key=lambda c: c[0])
         if cand[0] < best:
             best, free, best_m = cand[0], cand[1][len(locked):], cand[2]
@@ -99,6 +100,8 @@ def design(p, n_routes, locked=(), seconds=300.0, seed=0, free=FREE):
 
 
 if __name__ == "__main__":  # self-check on Mandl: valid sets, sorted by key, best no worse than the greedy first draw
+    from dataclasses import replace
+
     import bench
 
     p = bench.problem()
@@ -124,5 +127,8 @@ if __name__ == "__main__":  # self-check on Mandl: valid sets, sorted by key, be
     d0 = design(p, 0, seconds=6, seed=1, free=(4, 8))  # the AI picks the count
     assert time.time() - t < 9, "free-count design over budget"
     assert 4 <= len(d0) <= 8 and routes.valid(p, d0), d0
+    q = replace(p, towns=((0,), (4,), (8,), (12,)), max_transfers=0)  # towns to join without a change: half the pairs miss it
+    dt = design(q, 4, seconds=4, seed=1)  # where nothing asks for it
+    assert len(dt) == 4 and routes.valid(q, dt) and not sim.apart(q, dt), dt
     print("search ok:", len(res), "distinct sets, best key", res[0][0], "-> lns", sim.key(sim.evaluate(p, out)),
           "| free count:", len(fc), "then", len(d0), "routes")
