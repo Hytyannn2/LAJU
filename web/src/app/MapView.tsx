@@ -27,7 +27,7 @@ const WORLD: LatLng[] = [
   [85, 180],
   [85, -180],
 ];
-const NIGHT = "#0e1a24"; // the dark edge that keeps a coloured line readable on the satellite photo
+const NIGHT = "#0e1a24"; // the shade over everything outside Kelantan
 // Most useful name first: a name with no free room is left out until the map is zoomed in.
 const TOWNS: [string, number, number, "l" | "r", number?][] = [
   ["Kota Bharu", 6.1254, 102.2386, "r", -24], ["Gua Musang", 4.8844, 101.9682, "r", 12], ["Kuala Krai", 5.5308, 102.2019, "r"], ["Tanah Merah", 5.8087, 102.1471, "l", 17],
@@ -98,13 +98,12 @@ function OutsideKelantan() {
 
 type Rect = [number, number, number, number]; // left, top, right, bottom, in screen px
 const gap = (a: Rect, b: Rect) => Math.max(a[0] - b[2], b[0] - a[2], a[1] - b[3], b[1] - a[3]); // below 0: they overlap
-const ALONG = Array.from({ length: 41 }, (_, i) => 0.5 + ((i % 2 ? 1 : -1) * Math.ceil(i / 2)) / 42); // from the middle of a route outwards
 
-// Which town names and route numbers fit at this zoom without covering each other, and where. Short routes choose first.
-function place(map: L.Map, zoom: number, design: Drawn | null, visible: (i: number) => boolean) {
+// Which town names fit at this zoom without covering each other.
+function place(map: L.Map, zoom: number) {
   const taken: Rect[] = [];
   const free = (box: Rect) => Math.min(12, ...taken.map((t) => gap(box, t)));
-  const towns = TOWNS.filter(([name, lat, lng, side, down = 0]) => {
+  return TOWNS.filter(([name, lat, lng, side, down = 0]) => {
     const at = map.project([lat, lng], zoom);
     const [x, y] = [at.x, at.y + down];
     const w = name.length * 8 + 28;
@@ -113,37 +112,17 @@ function place(map: L.Map, zoom: number, design: Drawn | null, visible: (i: numb
     if (fits) taken.push(box);
     return fits;
   });
-  const size = (path: LatLng[]) => Math.max(...path.map((q) => Math.hypot(q[0] - path[0][0], q[1] - path[0][1])));
-  const numbers: { i: number; at: LatLng }[] = [];
-  const routes = [...(design?.routes ?? []).entries()].filter(([i, r]) => visible(i) && r.path.length);
-  for (const [i, { path }] of routes.sort((a, b) => size(a[1].path) - size(b[1].path))) {
-    const spots = ALONG.map((f) => {
-      const at = path[Math.round(f * (path.length - 1))];
-      const { x, y } = map.project(at, zoom);
-      const box: Rect = [x - 16, y - 16, x + 16, y + 16];
-      return { at, box, room: free(box) };
-    });
-    const best = spots.reduce((a, b) => (b.room > a.room ? b : a));
-    if (best.room < -5) continue;
-    taken.push(best.box);
-    numbers.push({ i, at: best.at });
-  }
-  return { towns, numbers };
 }
 
-// Town names (the satellite photo has none) and route numbers. Zoomed in, the map's own place names take over.
-function Names({ design, visible, towns: own }: { design: Drawn | null; visible: (i: number) => boolean; towns: boolean }) {
+// Town names (the satellite photo has none). Zoomed in, the map's own place names take over.
+function Names() {
   const map = useMap();
   const [zoom, setZoom] = useState(() => map.getZoom());
   useMapEvents({ zoomend: () => setZoom(map.getZoom()) });
-  const { towns, numbers } = useMemo(() => place(map, zoom, design, visible), [map, zoom, design, visible]);
+  const towns = useMemo(() => place(map, zoom), [map, zoom]);
   return (
     <>
-      {numbers.map(({ i, at }) => (
-        <Marker key={i} position={at} interactive={false} zIndexOffset={850} icon={L.divIcon({ className: "", iconSize: [0, 0], html: `<span class="badge on-map">${i + 1}</span>` })} />
-      ))}
-      {own &&
-        zoom < 11 && // where the name tiles below take over: Leaflet drops a layer's tiles below its minZoom
+      {zoom < 11 && // where the name tiles below take over: Leaflet drops a layer's tiles below its minZoom
         towns.map(([name, lat, lng, side, down = 0]) => (
           <Marker key={name} position={[lat, lng]} interactive={false} zIndexOffset={900} icon={L.divIcon({ className: "", iconSize: [0, 0], html: `<span class="town town-${side}" style="top:${down}px">${name}</span>` })} />
         ))}
@@ -151,23 +130,20 @@ function Names({ design, visible, towns: own }: { design: Drawn | null; visible:
   );
 }
 
-// The stops, to click. Far out only the key stops, small, so the dots do not hide the routes.
+// The stops, to click.
 function Stops({ design, visible, colors }: { design: Drawn; visible: (i: number) => boolean; colors: string[] }) {
-  const map = useMap();
-  const [near, setNear] = useState(() => map.getZoom() >= 11);
-  useMapEvents({ zoomend: () => setNear(map.getZoom() >= 11) });
   const names = useMemo(() => new Map(design.stops.map((s) => [s.id, s.name])), [design]);
   const color = (i: number) => colors[i % colors.length];
   return design.stops.map((s) => {
-    const first = s.key || near ? s.routes.find(visible) : undefined;
+    const first = s.routes.find(visible);
     return (
       first !== undefined && (
         <CircleMarker
           key={s.id}
           center={[s.lat, s.lng]}
-          radius={s.key ? (near ? 6 : 4) : 3.5}
+          radius={s.key ? 6 : 3.5}
           bubblingMouseEvents={false}
-          pathOptions={{ color: s.key ? NIGHT : color(first), weight: 2, fillColor: s.key ? "#fff" : NIGHT, fillOpacity: 1 }}
+          pathOptions={{ color: color(first), weight: s.key ? 3 : 2, fillColor: s.key ? "#fff" : "#111", fillOpacity: 1 }}
         >
           <Tooltip direction="bottom">
             <b>{s.name}</b> · {s.key ? "key stop" : "stop"} on a {s.road}
@@ -260,7 +236,6 @@ function Buses({ design, visible }: { design: Drawn; visible: (i: number) => boo
 export default function MapView({
   design,
   colors,
-  simple,
   streets,
   locked,
   showBuses,
@@ -273,7 +248,6 @@ export default function MapView({
 }: {
   design: Drawn | null;
   colors: string[];
-  simple: boolean; // the Budget page: one colour, no stops to click
   streets: boolean; // street map instead of the satellite photo
   locked: Set<number>;
   showBuses: boolean;
@@ -284,10 +258,7 @@ export default function MapView({
   pad: Pad;
   onView: (b: BBox) => void;
 }) {
-  const color = (i: number) => (simple ? "#0b5cad" : colors[i % colors.length]);
   const drawn = design?.routes.flatMap((r, i) => (visible(i) ? [{ r, i }] : [])) ?? [];
-  const width = simple ? 4 : 4.5;
-  const behind = !!design && !simple; // BAS.MY steps back once a design is on the map
   return (
     <MapContainer
       bounds={[[KELANTAN[0], KELANTAN[1]], [KELANTAN[2], KELANTAN[3]]]}
@@ -330,10 +301,9 @@ export default function MapView({
       </Pane>
       {/* BAS.MY first, so a design's routes draw over it. Dashed: no bus logged on it yet, its stops joined straight. */}
       <Pane name="basmy" style={{ zIndex: 380 }}>
-        {!behind && basmy.flatMap((r) => r.ways.map((w) => <Polyline key={`casing-${r.code}-${w.direction}`} positions={w.road ?? w.shape} interactive={false} pathOptions={{ color: "#fff", weight: 6, opacity: w.road ? 0.95 : 0.5 }} />))}
         {basmy.flatMap((r) =>
           r.ways.map((w) => (
-            <Polyline key={`basmy-${r.code}-${w.direction}`} positions={w.road ?? w.shape} pathOptions={{ color: behind ? "#f08a45" : "#c2500a", weight: behind ? 2 : 3.5, dashArray: w.road ? undefined : "5 6" }}>
+            <Polyline key={`basmy-${r.code}-${w.direction}`} positions={w.road ?? w.shape} pathOptions={{ color: r.color, weight: 3, opacity: 0.8, dashArray: w.road ? undefined : "4 6" }}>
               <Tooltip sticky>
                 BAS.MY <b>{r.code}</b> {r.name} ({w.direction === "1" ? "back" : "out"})
               </Tooltip>
@@ -341,25 +311,19 @@ export default function MapView({
           )),
         )}
       </Pane>
-      {/* Every casing lies under every line, also when one route is hidden and shown again: a pane of its own. */}
-      <Pane name="casing" style={{ zIndex: 390 }}>
-        {drawn.map(({ r, i }) => (
-          <Polyline key={`c${i}`} positions={r.path} interactive={false} pathOptions={{ color: simple ? "#fff" : NIGHT, weight: width + 3.5, opacity: simple ? 1 : 0.9 }} />
-        ))}
-      </Pane>
       {drawn.map(({ r, i }) => (
-        <Polyline key={`r${i}`} positions={r.path} interactive={!simple} pathOptions={{ color: color(i), weight: width, dashArray: locked.has(i) ? "10 6" : undefined }}>
-          {!simple && <Tooltip sticky>Route {i + 1}</Tooltip>}
+        <Polyline key={`r${i}`} positions={r.path} pathOptions={{ color: colors[i % colors.length], weight: 5, opacity: 0.85, dashArray: locked.has(i) ? "10 6" : undefined }}>
+          <Tooltip sticky>Route {i + 1}</Tooltip>
         </Polyline>
       ))}
       <Pane name="stops" style={{ zIndex: 420 }}>
-        {!simple && design && <Stops design={design} visible={visible} colors={colors} />}
+        {design && <Stops design={design} visible={visible} colors={colors} />}
       </Pane>
       {/* Click-through: the bus canvas covers the whole map, so it would take every click and hover meant for the stops. */}
       <Pane name="buses" style={{ zIndex: 450, pointerEvents: "none" }}>
         {showBuses && design && <Buses design={design} visible={visible} />}
       </Pane>
-      <Names design={design} visible={visible} towns={!streets} />
+      {!streets && <Names />}
       {basmyLive.map((b) => (
         <Marker key={`live-${b.bus}`} position={[b.lat, b.lng]} icon={liveBus} zIndexOffset={800} keyboard={false}>
           <Tooltip>

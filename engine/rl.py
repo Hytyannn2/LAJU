@@ -341,7 +341,7 @@ def polish(net, G, key, rs, acts, moves, gen, rng, k=16):
     dropped one is then drawn after other routes than it was, and copying that made the brain worse (night 2026-12-14)."""
     cut = lambda a: np.split(np.asarray(a), np.flatnonzero(np.asarray(a) == G.n) + 1)[:-1]  # the decisions of each route
     rts, H, g, reps = list(zip(rs, cut(acts))), net.encode(G), copy.copy(G), []  # g: G with the kept routes locked
-    for _ in range(moves):
+    for _ in range(moves if rts else 0):  # the routes joining the main towns can fill the whole design: none left to redraw
         drop = set(rng.choice(len(rts), int(rng.integers(1, min(3, len(rts)) + 1)), replace=False).tolist())
         kept = [x for j, x in enumerate(rts) if j not in drop]
         g.locked = G.locked + [r for r, _ in kept]
@@ -589,6 +589,23 @@ def _awake(on):
         ctypes.windll.kernel32.SetThreadExecutionState(0x80000001 if on else 0x80000000)  # continuous + system required
 
 
+def _cost(p, m):
+    """A design's cost for held-out maps. Lower is better and above 0: the score; in price mode the RM a day the buses
+    cost plus the riders not won at the map's price (net value seen from the other side: trips are fixed), times
+    1 + violation."""
+    if not p.rider_value:
+        return m["score"]
+    return max(m["cost_day"] + p.rider_value * (p.od.sum() - m["riders"]), 1.0) * (1 + m["violation"])
+
+
+def _grade(ps, ms, base):
+    """A brain's grade from its design's metrics `ms` on each held-out map `ps`; the smaller tuple is the better brain:
+    (rules broken, mean over the maps; cost against the baseline's, geometric mean: no map outweighs). Rules first, as in
+    sim.key: the score alone does not see a T-shaped route (sim's `forks`), so it saved brains that draw them."""
+    return (round(float(np.mean([m["violation"] for m in ms])), 6),
+            float(np.exp(np.mean([np.log(_cost(p, m) / b) for p, m, b in zip(ps, ms, base)]))))
+
+
 def _worker(rank, net, stop, lr, k, seed, threads, steps, evals, maps, archive, frac, moves):
     """One training process: per map, k samples; their best goes into the archive when it beats the entry there (T-C3);
     the archive's design gets `moves` destroy-and-repair moves (T-C5); one imitation step towards the archive's design
@@ -636,7 +653,7 @@ def _worker(rank, net, stop, lr, k, seed, threads, steps, evals, maps, archive, 
 def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None, awake=True, maps=None, moves=LNS_MOVES):
     """Train for `minutes` the computer is awake (from scratch, or from the weights file `start`): `workers` processes update one shared
     network (Hogwild, Recht et al. 2011), also imitating the winning repairs of `moves` LNS moves on each visit's design (T-C5). Saves the network to `out` whenever it beats the best so far (the file already
-    there included) on held-out cities, best of 8 samples. Progress for the website goes to out.with_suffix('.json'), and
+    there included) on held-out cities, best of 8 samples: fewer rules broken first, then lower cost (_grade). Progress for the website goes to out.with_suffix('.json'), and
     every LIVE_S seconds the policy's design of the Kelantan network to server.RL_LIVE (the website's AI training map).
     Every CHECKPOINT_MIN awake minutes the network also goes to CHECKPOINTS, and the archive of the best design per
     training map to archive.json beside `out` (kept for the next night while the maps and score version stay); awake:
@@ -661,26 +678,19 @@ def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None,
     val = [Graph(p, r) for p, r in kelantan_cities(6, seed=999)] + [Graph(synthetic(vr), int(vr.integers(3, 9))) for _ in range(3)]
     show, shown = showcase(), {"n": 0, "name": TARGET}
     val.append(show[0])
-    def cost(p, m):
-        """Lower is better and above 0: the score; in price mode the RM a day the buses cost plus the riders not won at
-        the map's price (net value seen from the other side: trips are fixed), times 1 + violation."""
-        if not p.rider_value:
-            return m["score"]
-        return max(m["cost_day"] + p.rider_value * (p.od.sum() - m["riders"]), 1.0) * (1 + m["violation"])
-
-    base = [cost(G.p, evaluate(G.p, routes.baseline(G.p, G.R))) for G in val]
+    base = [_cost(G.p, evaluate(G.p, routes.baseline(G.p, G.R))) for G in val]
 
     def held_out(net):
-        """(mean cost vs the baseline, what its designs look like on the Kelantan maps: trip-weighted shares, totals)."""
+        """(its _grade, what its designs look like on the Kelantan maps: trip-weighted shares, totals)."""
         best_m = [min((evaluate(G.p, rs) for rs in _samples(net, G, 8)), key=sim.key) for G in val]
         kel = [(G.p.od.sum(), m) for G, m in zip(val, best_m) if G.p.headways]
         w = np.array([t for t, _ in kel]) / sum(t for t, _ in kel)
         look = {k: float(np.dot(w, [m[k] for _, m in kel])) for k in ("d0", "unserved", "att", "walk")}
         look |= {k: float(sum(m[k] for _, m in kel)) for k in ("fleet", "total_km", "riders", "covered")}
         look |= {c: sum(m["category"].count(c) for _, m in kel) for c in ("shuttle", "local", "intertown")}
-        return float(np.exp(np.mean([np.log(cost(G.p, m) / b) for G, m, b in zip(val, best_m, base)]))), look  # geometric: no map outweighs
+        return _grade([G.p for G in val], best_m, base), look
 
-    best, seen = np.inf, None  # seen: what the best policy's designs look like
+    best, seen = (np.inf, np.inf), None  # best: a _grade; seen: what the best policy's designs look like
     if out.exists():  # never replace a better policy
         try:
             old = Net()
@@ -733,10 +743,11 @@ def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None,
             if s - checked >= 60 or not live:
                 checked = s
                 v, look = held_out(snap)
-                print(f"{s / 60:5.1f} min  {steps.value} updates  best of 8/baseline on held-out cities {v:.3f}  "
+                print(f"{s / 60:5.1f} min  {steps.value} updates  best of 8/baseline on held-out cities {v[1]:.3f}  "
+                      f"rules broken {v[0]:.4f}  "
                       f"Kelantan network score {now['metrics']['score']:.4f}", flush=True)
                 if v < best or not log["history"]:
-                    log["history"].append([round(s), round(min(v, best), 4)])  # [seconds, best so far], like the GA's history
+                    log["history"].append([round(s), round(min(v, best)[1], 4)])  # [seconds, cost of the best so far]; it may rise when that one breaks fewer rules
                 if v < best:
                     if seen:
                         log["found"].append([round(s), changes(seen, look)])
@@ -745,18 +756,18 @@ def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None,
                     out.parent.mkdir(exist_ok=True)
                     torch.save(snap.state_dict(), out.with_suffix(".part"))
                     _swap(out.with_suffix(".part"), out)  # one step, so the engine never loads half a file; Windows refuses while it reads
-                log.update(running=live, updates=steps.value, seconds=round(s), last=round(v, 4), updated=time.time())
+                log.update(running=live, updates=steps.value, seconds=round(s), last=round(v[1], 4), broken=v[0], updated=time.time())
                 _write(out.with_suffix(".json"), log)
             time.sleep(LIVE_S if live else 0)
     finally:
         if awake:
             _awake(False)
         keep_archive()
-    experiments.record("train", config, {"best": best, "replaced": replaced, "updates": steps.value, "awake_s": round(s),
+    experiments.record("train", config, {"best": best[1], "broken": best[0], "replaced": replaced, "updates": steps.value, "awake_s": round(s),
                                          "history": log["history"], "archive": len(archive)},
                        seeds={"torch": seed, "workers": [seed + r for r in range(workers)], "maps": 1, "validation": 999},
                        evals=evals.value + sim.EVALS, start=t0)
-    return best
+    return best[1]
 
 
 if __name__ == "__main__":
@@ -840,6 +851,12 @@ if __name__ == "__main__":
     for _ in range(5):
         l1 = imitate(net, opt, G, new[2])
     assert l1 < l0, (l0, l1)
+    full = Graph(p, 1, lock)  # every route locked, as when the routes joining the main towns fill a design: nothing to redraw
+    assert polish(net, full, sim.key(evaluate(p, lock)), [], [], 2, torch.Generator(), np.random.default_rng(0)) is None
+    # the judge that saves a brain: one with a T-shaped route loses to a clean one even at a better score, else cost decides
+    clean, fork, worse = {"violation": 0.0, "score": 2.0}, {"violation": 0.05, "score": 1.0}, {"violation": 0.0, "score": 3.0}
+    g = [_grade([p, p], [x, clean], [1.0, 1.0]) for x in (clean, worse, fork)]
+    assert g[0] < g[1] < g[2] and g[2][1] < g[0][1] and abs(g[0][1] - 2.0) < 1e-9, g
     w = Net().state_dict()  # a brain from before the rider's value (FS 16) loads and reads it as zero
     w["inp.weight"] = w["inp.weight"][:, :16]
     w = _weights(w)
