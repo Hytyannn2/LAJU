@@ -111,42 +111,29 @@ type Train = {
   error: string | null;
   design?: Omit<Design, "id">; // the best design so far, sent when newer than what we have
 };
-type School = {
-  running: boolean;
-  cities?: number;
-  updates?: number;
-  seconds?: number;
-  last?: number; // latest check: AI cost / baseline cost on maps it never trains on
-  history: [number, number][]; // [training seconds, best so far], every time the saved policy improves
-  found?: [number, string][]; // [training seconds, how its designs changed], at each improvement
-  live?: { n: number } & Partial<Live>; // just { n } when we already have frame n
-};
-// The AI's own design of the Kelantan network while it trains (engine rl.frame), redrawn every few seconds.
-type Live = {
-  n: number;
-  name?: string; // the saved run whose map it designs (engine rl.TARGET); before 2026-11-07 the Kelantan network
-  seconds: number;
-  now: Omit<Design, "id">;
-  best: Omit<Design, "id">;
-  best_at: number;
-};
-
 const MapView = dynamic(() => import("./MapView"), {
   ssr: false,
   loading: () => <p className="grid h-full place-items-center">Loading the map…</p>,
 });
 
 const TABS = [
-  ["budget", "Budget"],
   ["design", "Design"],
   ["result", "Result"],
   ["saved", "Saved"],
+  ["budget", "Budget"],
 ] as const;
-type Tab = (typeof TABS)[number][0] | "ai"; // ai: the AI lab, opened from Design, Advanced
+type Tab = (typeof TABS)[number][0];
 const KELANTAN: BBox = [4.5, 101.3, 6.3, 102.7]; // the whole state, as engine/server.py KELANTAN
+// Key stops by how much of the state the map shows, never under 40. A state-wide map always gets 150: with 146 no legal
+// routes could join all the main towns (2026-12-23).
+function stopsFor([s, w, n, e]: BBox) {
+  const [S, W, N, E] = KELANTAN;
+  const part = (Math.max(0, Math.min(n, N) - Math.max(s, S)) * Math.max(0, Math.min(e, E) - Math.max(w, W))) / ((N - S) * (E - W));
+  return part >= 2 / 3 ? 150 : Math.round(Math.max(40, 150 * part));
+}
 const STATE_NETWORK = "Kelantan network"; // the saved run that stays on top of the Saved list
-const COLORS = ["#60a5fa", "#f87171", "#4ade80", "#c084fc", "#1746c9", "#22d3ee", "#f472b6", "#e10069", // 16, one a route in a 16-route design:
-  "#695aff", "#a8bf00", "#009600", "#c300d2", "#0087b4", "#87a587", "#a569a5", "#ff3cff"]; // two buses in one colour look like one route that forks. None is orange: that is BAS.MY today
+const COLORS = ["#60a5fa", "#f87171", "#4ade80", "#c084fc", "#fb923c", "#22d3ee", "#f472b6", "#e10069", // 16, one a route in a 16-route design:
+  "#695aff", "#c36900", "#009600", "#c300d2", "#0087b4", "#87a587", "#a569a5", "#ff3cff"]; // two buses in one colour look like one route that forks
 const CATEGORY = { shuttle: "Shuttle", local: "Local", intertown: "Inter-town" }; // engine order: sim.CATEGORIES
 const ROLE = {
   trunk: ["Trunk", "a main line: a bus every 15 min or better at its busiest"],
@@ -289,23 +276,18 @@ export default function Designer() {
   const [listing, setListing] = useState(true); // the list of saved designs is on its way
   const [compare, setCompare] = useState<string[]>([]);
   const [train, setTrain] = useState<Train | null>(null);
-  const [school, setSchool] = useState<School | null>(null);
-  const [live, setLive] = useState<Live | null>(null);
-  const [liveView, setLiveView] = useState<"now" | "best">("now");
   const [wide, setWide] = useState(false); // the panels are hidden
   const [streets, setStreets] = useState(false); // a street map in place of the satellite photo
   const [printing, setPrinting] = useState<BBox | null>(null); // the PDF report is being made, of this part of the map
-  const [tab, setTab] = useState<Tab>("budget");
+  const [tab, setTab] = useState<Tab>("design");
   const [drawn, setDrawn] = useState<Design | null>(); // the network the Budget page puts on the map; undefined: not known yet
   const [showBuses, setShowBuses] = useState(true);
-  const [toast, setToast] = useState<string | null>(null);
-  const [desktop, setDesktop] = useState<NotificationPermission | "">("");
   const [shown, setShown] = useState<{ id: string; routes: Set<number> } | null>(null); // route filter; another design = all
 
   const [basmy, setBasmy] = useState<BasmyRoute[]>([]);
   const [basmyLive, setBasmyLive] = useState<BasmyBus[] | null>(null); // null: not asked yet
   const [showBasmy, setShowBasmy] = useState<boolean | null>(null); // null: until the planner chooses, on only while no design is open
-  const ours = tab === "budget" ? drawn : tab === "ai" && live ? live[liveView] : design; // the network on the map
+  const ours = tab === "budget" ? drawn : design; // the network on the map
   const basmyOn = tab === "budget" ? drawn === null : (showBasmy ?? !ours); // the Budget page shows BAS.MY or a new network, never both
 
   const set = (patch: Partial<Form>) => setForm({ ...form, ...patch });
@@ -349,38 +331,6 @@ export default function Designer() {
     window.setTimeout(() => window.print(), 1500); // the map needs a moment to load its photos at the new size
   }
 
-  // The deep-RL designer's own training (python rl.py <minutes>), live: every 5 s while it trains, else every minute.
-  // Each improvement while the page is open pops up, and on the desktop too once the planner allowed it.
-  useEffect(() => {
-    let alive = true;
-    let timer = 0;
-    let seen = -1; // improvements already shown
-    let frame = 0; // the live design we have
-    const tick = async () => {
-      const s = await call<School>(`/engine/rl/training?live=${frame}`).catch(() => null);
-      if (!alive) return;
-      if (s) {
-        if (seen > 0 && s.history.length > seen) {
-          const what = s.found?.[s.found.length - 1]?.[1];
-          const text = `The AI improved: ${s.history[seen - 1][1].toFixed(3)}× to ${s.history[s.history.length - 1][1].toFixed(3)}× the simple method's cost.${what ? ` Its designs changed: ${what}.` : ""}`;
-          setToast(text);
-          window.setTimeout(() => setToast((t) => (t === text ? null : t)), 30000);
-          if (typeof Notification !== "undefined" && Notification.permission === "granted") new Notification("LAJU AI got better", { body: text });
-        }
-        seen = s.history.length;
-        if (s.live) frame = s.live.n;
-        if (s.live?.now) setLive(s.live as Live);
-        setSchool(s);
-      }
-      timer = window.setTimeout(tick, s?.running ? 5000 : 60000);
-    };
-    tick();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, []);
-
   // While training runs, poll its progress; the map follows the best design so far.
   const runId = design?.id;
   const training = !!train?.running;
@@ -420,6 +370,8 @@ export default function Designer() {
     }
   }
 
+  // A state-wide map (100 key stops or more) gets 5 minutes at least: with 20 s, towns stayed unjoined (seen 2026-12-23).
+  const seconds = view && stopsFor(view) >= 100 ? Math.max(form.seconds, 300) : form.seconds;
   function designNetwork() {
     const byId = new Map(design?.stops.map((s) => [s.id, s]));
     const keep = design ? [...locked].sort((a, b) => a - b).map((i) => design.routes[i]) : [];
@@ -435,6 +387,10 @@ export default function Designer() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           ...form,
+          optimizer: FORM.optimizer, // the next three are not asked of the planner, so a design opened earlier cannot bring its own
+          max_km: 0,
+          n_stops: stopsFor(view!), // the button is off without a view
+          seconds,
           bbox: view,
           locked: lockedStops,
         }),
@@ -491,8 +447,6 @@ export default function Designer() {
   };
   const pair = compare.map((id) => runs.find((r) => r.id === id)).filter((r): r is Run => !!r);
   const saved = [...runs].sort((a, b) => Number(b.name === STATE_NETWORK) - Number(a.name === STATE_NETWORK)); // the state network stays on top
-  const shownName = live?.name ?? STATE_NETWORK; // the run whose map the AI lab draws
-  const state = runs.find((r) => r.name === shownName);
   const quiet = train?.history.length ? train.seconds - train.history[train.history.length - 1][0] : 0; // training time since the last better design
   const keyStops = design ? new Map(design.stops.filter((s) => s.key).map((s) => [s.id, s.name])) : null;
   const ends = (r: Design["routes"][number]) => {
@@ -500,7 +454,7 @@ export default function Designer() {
     return `${names[0]} ↔ ${names[names.length - 1]}`;
   };
   // A whole number of the form, kept inside what the engine takes.
-  const num = (k: "n_routes" | "n_stops" | "max_route_min" | "seconds" | "max_buses" | "max_km" | "max_bus_km" | "max_vh", min: number, max: number) => ({
+  const num = (k: "n_routes" | "max_route_min" | "seconds" | "max_buses" | "max_bus_km" | "max_vh", min: number, max: number) => ({
     value: form[k],
     min,
     max,
@@ -508,8 +462,7 @@ export default function Designer() {
   });
   const open = (k: Tab) => {
     setTab(k);
-    if (k === "saved" || k === "ai") refreshRuns();
-    if (k === "ai" && live) setFocus([...KELANTAN]);
+    if (k === "saved") refreshRuns();
   };
   const pad: Pad = [80, tab === "budget" && !wide ? 480 : 30, 30, wide ? 30 : 440]; // MapView reads the numbers, not the array
 
@@ -518,7 +471,7 @@ export default function Designer() {
       <nav aria-label="Pages">
         <b>LAJU</b>
         {TABS.map(([k, label]) => (
-          <button key={k} aria-current={tab === k || (tab === "ai" && k === "design") ? "page" : undefined} onClick={() => open(k)}>
+          <button key={k} aria-current={tab === k ? "page" : undefined} onClick={() => open(k)}>
             {label}
             {k === "result" && training && <i className="live" role="img" aria-label="improving now" />}
           </button>
@@ -529,7 +482,6 @@ export default function Designer() {
         <MapView
           design={ours ?? null}
           colors={COLORS}
-          simple={tab === "budget"}
           streets={streets}
           locked={ours === design ? locked : NONE}
           showBuses={showBuses && tab !== "budget"}
@@ -553,7 +505,6 @@ export default function Designer() {
         />
         {tab !== "budget" && (
           <button aria-pressed={basmyOn} onClick={() => setShowBasmy(!basmyOn)}>
-            <i style={{ background: "var(--basmy)" }} />
             BAS.MY today{basmyOn && basmyLive?.length ? `, ${basmyLive.length} buses now` : ""}
           </button>
         )}
@@ -587,7 +538,7 @@ export default function Designer() {
               Design network for this map view
             </button>
             <p className="soft">
-              {training ? "The AI is still improving the open design. Pause it on the Result page first." : `Takes about ${Math.max(2, Math.round((form.seconds + 80) / 60))} minutes.`}
+              {training ? "The AI is still improving the open design. Pause it on the Result page first." : `Takes about ${Math.max(2, Math.round((seconds + 80) / 60))} minutes.`}
             </p>
             <details>
               <summary>Advanced</summary>
@@ -596,23 +547,8 @@ export default function Designer() {
                   Name
                   <input value={form.name} onChange={(e) => set({ name: e.target.value })} placeholder="optional" />
                 </label>
-                <label className="field">
-                  Designer
-                  <select value={form.optimizer} onChange={(e) => set({ optimizer: e.target.value })}>
-                    {Object.entries(OPTIMIZERS).map(([k, v]) => (
-                      <option key={k} value={k}>
-                        {v}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                {form.optimizer !== "baseline" && (
-                  <Num label="Search time, seconds" {...num("seconds", 1, 600)}>
-                    <Help id="search-help">How long the AI looks for better routes. Reading the map and scoring add about 80 seconds more.</Help>
-                  </Num>
-                )}
-                <Num label="AI key stops" {...num("n_stops", 5, 150)}>
-                  <Help id="stops-help">The main stops the AI places where people live and travel. It adds smaller stops along the way, only on roads where a bus can stop safely.</Help>
+                <Num label="Search time, seconds" {...num("seconds", 1, 600)}>
+                  <Help id="search-help">How long the AI looks for better routes. A map of the whole state gets at least 300. Reading the map and scoring add about 80 seconds more.</Help>
                 </Num>
                 {Object.values(CATEGORY).map((label, c) => (
                   <Num
@@ -632,86 +568,12 @@ export default function Designer() {
                   </Num>
                 ))}
                 <Num label="Longest route one way, min" {...num("max_route_min", 0, 600)} />
-                <Num label="Total length of lines, km" {...num("max_km", 0, 10_000)}>
-                  <Help id="length-help">The length of all lines on the map added up, not the km driven in a day.</Help>
-                </Num>
                 <Num label="Km a day, all buses" {...num("max_bus_km", 0, 1_000_000)} />
                 <Num label="Bus-hours a day" {...num("max_vh", 0, 100_000)} />
-                <p className="soft">In the last four, 0 means no limit.</p>
-                <button className="use" onClick={() => open("ai")}>
-                  AI lab{school?.running ? ": training now" : ""}
-                </button>
+                <p className="soft">In the last three, 0 means no limit.</p>
               </div>
             </details>
           </section>
-        </div>
-      )}
-
-      {tab === "ai" && (
-        <div className="left">
-          <section className="card">
-            <div className="field">
-              <h1>AI lab</h1>
-              <button className="use" onClick={() => open("design")}>
-                Back
-              </button>
-            </div>
-            {!school?.history.length ? (
-              <p>No AI training recorded yet.</p>
-            ) : (
-              <>
-                <p>
-                  The AI {school.running ? "is practising" : "has practised"} on {school.cities} Kelantan maps, {n0(school.updates ?? 0)} rounds so far. The best version designs your networks.
-                </p>
-                <Curve h={school.history} seconds={school.seconds ?? 0} fmt={(v) => `${v.toFixed(3)}×`} what="Cost against the simple method" />
-                <p className="soft">1.000× is as good as the simple method. Lower is better.{school.running && school.last !== undefined && ` Latest check: ${school.last.toFixed(3)}×.`}</p>
-                {!!school.found?.length && (
-                  <details>
-                    <summary>What it learned</summary>
-                    <ul className="grid gap-1">
-                      {school.found
-                        .slice(-5)
-                        .reverse()
-                        .map(([t, what]) => (
-                          <li key={t}>
-                            <span className="soft">{dur(t)}:</span> {what}
-                          </li>
-                        ))}
-                    </ul>
-                  </details>
-                )}
-                {typeof Notification !== "undefined" && (
-                  <button className="use" disabled={(desktop || Notification.permission) !== "default"} onClick={() => Notification.requestPermission().then(setDesktop)}>
-                    {{ default: "Tell me when it improves", granted: "You will be told when it improves", denied: "Notifications are blocked in this browser" }[desktop || Notification.permission]}
-                  </button>
-                )}
-              </>
-            )}
-          </section>
-          {live && (
-            <section className="card">
-              <h2>Its own design, on the map now</h2>
-              <Seg
-                label="Which version"
-                value={liveView}
-                onChange={setLiveView}
-                options={[
-                  ["now", `Now, ${dur(live.seconds)}`],
-                  ["best", `Best, at ${dur(live.best_at)}`],
-                ]}
-              />
-              <Facts
-                rows={[
-                  ["Map", shownName],
-                  ["Score, lower is better", live[liveView].metrics.score.toFixed(3) + (state ? ` (saved design ${state.score.toFixed(3)})` : "")],
-                  ["Trips it cannot carry", pct(live[liveView].metrics.unserved) + (state ? ` (saved design ${pct(state.unserved)})` : "")],
-                  ["Direct trips", pct(live[liveView].metrics.d0)],
-                  ["Buses", String(live[liveView].metrics.fleet)],
-                  ["People within 500 m", pct(live[liveView].coverage)],
-                ]}
-              />
-            </section>
-          )}
         </div>
       )}
 
@@ -1024,12 +886,6 @@ export default function Designer() {
       )}
 
       <div className="notes">
-        {toast && (
-          <div className="status" role="status">
-            {toast}
-            <button onClick={() => setToast(null)}>Close</button>
-          </div>
-        )}
         {error && (
           <div className="status failed" role="alert">
             {error}
