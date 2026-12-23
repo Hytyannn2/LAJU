@@ -235,10 +235,11 @@ def _ga(p, k, lk, seed, seconds, generations=0, t0=None, seeds=(), pool=None, pr
     """routes.evolve from `seeds` for `seconds` (or `generations`). -> (routes, curve, generations)"""
     import routes
 
-    t0, curve = t0 or time.time(), []
+    t0, curve, best = t0 or time.time(), [], None
     for g, scored in enumerate(routes.evolve(p, k, lk, seed=seed, seeds=seeds, pool=pool, propose=propose)):
-        if not curve or scored[0][0] < curve[-1][2]:
-            curve.append([round(time.time() - t0, 1), g, scored[0][0]])
+        if not curve or scored[0][0] < best:
+            best = scored[0][0]  # routes.rank: rules first, then the score
+            curve.append([round(time.time() - t0, 1), g, best[-1]])
         if (g >= generations) if generations else (time.time() - t0 >= seconds):
             return [list(r) for r in lk] + scored[0][1], curve, g
 
@@ -451,10 +452,10 @@ def speed(generations=20, seed=0):
 
     def run(pool):
         gen = routes.evolve(p, k, lk, seed=seed, pool=pool)
-        best = [next(gen)[0][0]]  # the first population: warms the workers, not timed
+        best = [next(gen)[0][0][-1]]  # the first population: warms the workers, not timed
         t0 = time.time()
         for _ in range(generations):
-            best.append(next(gen)[0][0])
+            best.append(next(gen)[0][0][-1])
         return best, round(time.time() - t0, 2)
 
     try:

@@ -9,7 +9,7 @@ evolve():   genetic algorithm over whole route sets (Phase 4), operators after M
 """
 import random
 import time
-from itertools import combinations, permutations
+from itertools import accumulate, combinations, permutations
 
 import numpy as np
 from scipy.sparse import csr_matrix
@@ -274,8 +274,15 @@ def _init(p, locked):
     _P, _LOCKED = p, [list(r) for r in locked]
 
 
+def rank(p, locked, rs):
+    """How good a plan is, smaller is better: (routes held twice, either way round; road rules broken; score)."""
+    rs = locked + rs
+    m = evaluate(p, rs)
+    return len(rs) - len({min(tuple(r), tuple(r[::-1])) for r in rs}), round(m["violation"], 6), m["score"]
+
+
 def _fit(rs):
-    return evaluate(_P, _LOCKED + rs)["score"]
+    return rank(_P, _LOCKED, rs)
 
 
 def free_gb():
@@ -314,8 +321,8 @@ def ga(p, n_routes, locked=(), seconds=20.0, pop=40, seed=0, seeds=(), pool=None
 
 
 def evolve(p, n_routes, locked=(), pop=40, seed=0, seeds=(), pool=None, propose=None):
-    """Yields the population after every generation, forever: [(score, free routes)], best first.
-    Needs at least one route that is not locked. With a pool (routes.pool, same p and locked) children are scored in
+    """Yields the population after every generation, forever: [(rank(), free routes)], best first.
+    Needs at least one route that is not locked; ValueError on a map without two joined stops. With a pool (routes.pool, same p and locked) children are scored in
     parallel; results match the serial run for a seed.
     `propose(rs, k)` (T-B4): if given, a "new route" mutation takes its route from it instead of `new_route()`; rs = the child's free routes, k = the one replaced."""
     rng = random.Random(seed)
@@ -326,15 +333,17 @@ def evolve(p, n_routes, locked=(), pop=40, seed=0, seeds=(), pool=None, propose=
     nb = [[int(j) for j in np.flatnonzero(np.isfinite(p.time[i])) if j != i] for i in range(n)]
     weight = (p.od.sum(0) + p.od.sum(1) + 1e-9).tolist()
     rest = [] if p.rest_end is None else [int(i) for i in np.flatnonzero(p.rest_end)]
-    ends = rest if len(rest) >= 2 else range(n)
+    joined = lambda ends: [(i, j) for i in ends for j in ends if i != j and np.isfinite(D[i, j])]
+    pairs = joined(rest) or joined(range(n))  # the ends of a new route: rest places where two of them are joined
+    if not pairs:
+        raise ValueError("no two stops on this map are joined by road")
+    odds = list(accumulate(weight[i] * weight[j] for i, j in pairs))
 
     def new_route():
-        while True:
-            i, j = rng.choices(ends, weights=[weight[x] for x in ends], k=2)
-            if i != j and np.isfinite(D[i, j]):
-                r = unturn(p, path(pred, i, j))
-                k = rng.randrange(len(r) - p.max_len + 1) if len(r) > p.max_len else 0
-                return settle(p, trim(p, r[k:]))
+        i, j = rng.choices(pairs, cum_weights=odds)[0]
+        r = unturn(p, path(pred, i, j))
+        k = rng.randrange(len(r) - p.max_len + 1) if len(r) > p.max_len else 0
+        return settle(p, trim(p, r[k:]))
 
     def fill(rs):
         rs = [list(r) for r in rs][:free]
@@ -375,7 +384,7 @@ def evolve(p, n_routes, locked=(), pop=40, seed=0, seeds=(), pool=None, propose=
         return rs
 
     def fit(xs):  # chunksize 1: the default (3 for 38 children on 4 workers) left one worker alone at the end (T-B3)
-        return list(zip(pool.map(_fit, xs, chunksize=1) if pool else [evaluate(p, locked + rs)["score"] for rs in xs], xs))
+        return list(zip(pool.map(_fit, xs, chunksize=1) if pool else [rank(p, locked, rs) for rs in xs], xs))
 
     start = [fill(baseline(p, n_routes, locked)[len(locked):])] + [fill(s) for s in seeds]
     start += [fill([]) for _ in range(pop - len(start))]
@@ -420,7 +429,7 @@ if __name__ == "__main__":
     lock = [[0, 1, 2]]
     g = ga(p, 4, locked=lock, seconds=3)
     assert g[0] == lock[0] and len(g) == 4 and valid(p, g), g
-    sb, sg = evaluate(p, b)["score"], evaluate(p, ga(p, 4, seconds=3))["score"]
+    sb, sg = evaluate(p, b)["score"], evaluate(p, ga(p, 4, seconds=3))["score"]  # neither breaks a rule here
     assert sg <= sb, (sg, sb)
     gen = evolve(p, 4, seeds=[next(evolve(p, 4))[5][1]])  # resuming from a saved population member works
     best = [next(gen)[0][0] for _ in range(50)]
@@ -453,4 +462,4 @@ if __name__ == "__main__":
         a, b = evolve(p, 4, lock, seed=3), evolve(p, 4, lock, seed=3, pool=pl)
         sa, sb2 = [next(a)[0][0] for _ in range(20)], [next(b)[0][0] for _ in range(20)]
     assert sa == sb2, (sa, sb2)
-    print("ok baseline", round(sb, 3), "ga", round(sg, 3), "training", round(best[0], 3), "->", round(best[-1], 3))
+    print("ok baseline", round(sb, 3), "ga", round(sg, 3), "training", round(best[0][-1], 3), "->", round(best[-1][-1], 3))
