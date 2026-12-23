@@ -4,6 +4,8 @@ import re
 import tempfile
 import threading
 import time
+from collections import Counter
+from contextlib import contextmanager
 from datetime import date, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -30,8 +32,38 @@ CHECKPOINT_S = 60  # a training run is saved this often (and when paused): a cra
 AI_EVERY_S = 600  # Train adds fresh designs from the deep-RL policy this often: the run gains what the AI learns meanwhile
 app = FastAPI(title="LAJU engine")
 jobs = {}  # run id -> {"thread", "stop", "train", "output", "error"?}: trainings started by this process
-start_lock = threading.Lock()
-_robust_lock = threading.Lock()  # one range check at a time: each takes minutes and moves sim's demand constants
+start_lock = threading.Lock()  # held while a button looks at what is working and starts, and while it writes its result into a run
+busy = Counter()  # what works besides the trainings: "design", "range", ("simulate", run id)
+RANGE = "a range check is running, try again in a few minutes"  # it moves sim's demand constants: a plan would be scored wrong
+
+
+def _training(rid=None):
+    """Is this run training (None: is any)?"""
+    return any(j["thread"].is_alive() for i, j in list(jobs.items()) if rid in (None, i))
+
+
+@contextmanager
+def _claim(what, refuse):
+    """A button at work. refuse() says why it may not start now, or gives None; it is asked and `what` is claimed in one step,
+    so that no other button starts in between."""
+    with start_lock:
+        if why := refuse():
+            raise HTTPException(409, why)
+        busy[what] += 1
+    try:
+        yield
+    finally:
+        with start_lock:
+            busy[what] -= 1
+
+
+def _attach(f, what, value):
+    """Write one result into a run as it is on disk now: another button may have saved since this one read it."""
+    with start_lock:
+        d = json.loads(f.read_text())
+        d["output"][what] = value
+        _save(f, d)
+    return value
 
 
 class Stop(BaseModel):
@@ -214,10 +246,9 @@ def budget_design(n: int):
 
 
 @app.post("/design")
+@_claim("design", lambda: RANGE if busy["range"] else None)
 def design(req: DesignRequest):
     t0, e0 = time.time(), sim.EVALS
-    if _robust_lock.locked():  # a range check has moved sim's demand constants: this design would be scored wrong
-        raise HTTPException(409, "a range check is running, try again in a few minutes")
     if not req.n_routes and req.optimizer != "rl+ga":  # checked before the map is built (k == 0 exactly when n_routes is 0)
         raise HTTPException(422, "n_routes 0 (the AI picks the count) needs rl+ga")
     p, net, k, lk = _problem(req)
@@ -291,43 +322,32 @@ def simulate(rid: str, scale: float = 1.0):
 
     if not 0 < scale <= 10:
         raise HTTPException(422, "scale must be in (0, 10]")
-    if rid in jobs and jobs[rid]["thread"].is_alive():
-        raise HTTPException(409, "pause training first: its next save would overwrite the simulation")
-    f = _path(rid)
-    d = json.loads(f.read_text())
-    d["output"]["sumo"] = traffic.simulate(d["output"], scale)
-    _save(f, d)
-    return d["output"]["sumo"]
+    with _claim(("simulate", rid), lambda: "pause training first: its next save would overwrite the simulation" if _training(rid) else None):
+        f = _path(rid)
+        return _attach(f, "sumo", traffic.simulate(json.loads(f.read_text())["output"], scale))
 
 
 @app.post("/runs/{rid}/robust")
+@_claim("range", lambda: "pause training first" if _training() else "a range check is already running" if busy["range"]
+        else "a design is being made, try again when it is done" if busy["design"] else None)
 def robust_range(rid: str):
     """The run's gain over BAS.MY today in the 27 demand scenarios (as results/robust-e2.py), saved in the run."""
-    # experiments.scenarios changes sim.THETA / sim.WAIT_WEIGHT while it runs: no training may score at the same time
-    if any(j["thread"].is_alive() for j in jobs.values()):
-        raise HTTPException(409, "pause training first")
-    if not _robust_lock.acquire(blocking=False):
-        raise HTTPException(409, "a range check is already running")
-    try:
-        import exam
+    # experiments.scenarios changes sim.THETA / sim.WAIT_WEIGHT while it runs: nothing else may score at the same time
+    import exam
 
-        f = _path(rid)
-        d = json.loads(f.read_text())
-        if "timetable" in d:
-            raise HTTPException(422, "BAS.MY today is the base of every scenario")
-        p, net, _, lk = _problem(DesignRequest(**d["input"]))
-        rs = lk + _routes(d, p, net, lk)
-        bp, _, brs, heads, _, _, _ = exam.load("BAS.MY today")
-        out = experiments.scenarios((bp, brs, heads), [(d["input"]["name"] or rid, p, rs)])
-        j = experiments.SCENARIOS.index((sim.THETA, sim.WAIT_WEIGHT, 1.0))
-        g = (np.array(out["riders"][0]) / np.array(out["base_riders"])).round(3).tolist()  # gain over BAS.MY per scenario
-        d["output"]["robust"] = {"default": g[j], "low": min(g), "high": max(g), "riders": out["riders"][0],
+    f = _path(rid)
+    d = json.loads(f.read_text())
+    if "timetable" in d:
+        raise HTTPException(422, "BAS.MY today is the base of every scenario")
+    p, net, _, lk = _problem(DesignRequest(**d["input"]))
+    rs = lk + _routes(d, p, net, lk)
+    bp, _, brs, heads, _, _, _ = exam.load("BAS.MY today")
+    out = experiments.scenarios((bp, brs, heads), [(d["input"]["name"] or rid, p, rs)])
+    j = experiments.SCENARIOS.index((sim.THETA, sim.WAIT_WEIGHT, 1.0))
+    g = (np.array(out["riders"][0]) / np.array(out["base_riders"])).round(3).tolist()  # gain over BAS.MY per scenario
+    return _attach(f, "robust", {"default": g[j], "low": min(g), "high": max(g), "riders": out["riders"][0],
                                  "violation": out["violation"][0], "base_riders": out["base_riders"],
-                                 "scenarios": out["scenarios"], "date": date.today().isoformat(), "score_version": SCORE_VERSION}
-        _save(f, d)
-        return d["output"]["robust"]
-    finally:
-        _robust_lock.release()
+                                 "scenarios": out["scenarios"], "date": date.today().isoformat(), "score_version": SCORE_VERSION})
 
 
 def _ai(p, net, k, lk, seed):
@@ -348,21 +368,39 @@ def _ai(p, net, k, lk, seed):
         return out
 
 
+def _job(work, name, j, *args):
+    """A training thread's work; when it breaks, the planner is told."""
+    try:
+        work(*args, j)
+    except Exception as err:
+        j["error"] = f"{name} stopped: {err}"
+        raise
+
+
+def _redraw(d, j, p, net, rs, req, why=True):
+    """The run's design drawn anew. While its routes and buses are the same, its traffic and range results still hold."""
+    out, was = _output(p, net, rs, req, why), d["output"]
+    buses = lambda x: ([r["stops"] for r in x["routes"]], x["metrics"].get("headway"))
+    if buses(out) == buses(was):
+        out |= {x: was[x] for x in ("sumo", "robust") if x in was}
+    d["output"] = j["output"] = out
+
+
 def _train(f, d, p, net, k, lk, req, j):
     """Training thread: the genetic algorithm keeps improving the run's routes until j["stop"] is set.
     Starts from the run's current routes, its saved population when resuming, and the deep-RL policy's designs, which it
     asks again every AI_EVERY_S: the policy keeps getting better while python rl.py trains. The routes it starts from
     are the master network (p.keep): a design that changes them must win enough to pay for it (sim.KEEP), and each of
     its routes keeps the number (and colour) of the master route it replaces (sim.match)."""
-    tr = d["train"]
+    tr, nodes = d["train"], net["nodes"].tolist()
     now = _routes(d, p, net, lk)
     p.keep = tuple(lk + now)
-    seeds = tr.get("population", []) + [now]
-    h = tr["history"]  # [training seconds, best score]: generation 0, then every improvement
-    best = evaluate(p, lk + now)["score"] if h else float("inf")  # by today's rules, which may have changed since
-    if h and abs(h[-1][1] - best) > 1e-6 * best:  # they did: the curve shows the jump, the panel today's numbers
-        h.append([round(tr["seconds"], 1), best])
-        d["output"] = j["output"] = _output(p, net, lk + now, req)
+    seeds = (tr.get("population", []) if tr.get("nodes") == nodes else []) + [now]  # another map's stop numbers mean other stops
+    h = tr["history"]  # [training seconds, best score]: the design it starts from, then every improvement; the score may go up
+    best = routes.rank(p, lk, now)  # when a road rule is mended. By today's rules, which may have changed since
+    if not h or abs(h[-1][1] - best[-1]) > 1e-6 * best[-1]:  # they did: the curve shows the jump, the panel today's numbers
+        h.append([round(tr["seconds"], 1), best[-1]])
+        _redraw(d, j, p, net, lk + now, req)
     t0, s0, saved = time.time(), tr["seconds"], time.time()
     try:
         while not j["stop"].is_set():
@@ -371,23 +409,20 @@ def _train(f, d, p, net, k, lk, req, j):
             for scored in routes.evolve(p, k, lk, seed=tr["generation"], seeds=[rs for rs in seeds + ai if routes.valid(p, rs)]):
                 tr["generation"] += 1
                 tr["seconds"] = s0 + time.time() - t0
-                tr["population"] = [rs for _, rs in scored]
+                tr["population"], tr["nodes"] = [rs for _, rs in scored], nodes
                 if scored[0][0] < best:
                     best = scored[0][0]
-                    d["output"] = j["output"] = _output(p, net, lk + match(now, scored[0][1])[0], req, why=False)
-                    h.append([round(tr["seconds"], 1), best])  # after the design: see _status
+                    _redraw(d, j, p, net, lk + match(now, scored[0][1])[0], req, why=False)
+                    h.append([round(tr["seconds"], 1), best[-1]])  # after the design: see _status
                 if j["stop"].is_set() or time.time() - asked > AI_EVERY_S:
                     break
                 if time.time() - saved > CHECKPOINT_S:
                     _save(f, d)
                     saved = time.time()
             seeds = tr["population"]
-    except Exception as err:  # keep what it learned and tell the planner
-        j["error"] = f"training stopped: {err}"
-        raise
-    finally:
+    finally:  # keep what it learned
         try:  # the best design, now with why each route exists
-            d["output"] = j["output"] = _output(p, net, lk + _routes(d, p, net, lk), req)
+            _redraw(d, j, p, net, lk + _routes(d, p, net, lk), req)
         finally:
             _save(f, d)
 
@@ -400,11 +435,14 @@ def _improve(f, d, p, net, k, lk, req, j):
     s = evaluate(p, lk + now)["score"]  # by today's rules, which may have changed since
     if not h or abs(h[-1][1] - s) > 1e-6 * s:  # they did: the curve shows the jump, the panel today's numbers
         h.append([round(tr["seconds"], 1), s])
-        d["output"] = j["output"] = _output(p, net, lk + now, req)
+        _redraw(d, j, p, net, lk + now, req)
     t0, s0 = time.time(), tr["seconds"]
 
     def make(spots):
-        return _problem(req.model_copy(update={"spots": spots}))[:2]
+        try:
+            return _problem(req.model_copy(update={"spots": spots}))[:2]
+        except HTTPException as err:
+            raise ValueError(err.detail)
 
     try:
         for s, spots, rs, p2, net2, kept in kelantan.improve_stops(make, net["spots"], now, k, stop=j["stop"].is_set):
@@ -412,14 +450,11 @@ def _improve(f, d, p, net, k, lk, req, j):
             tr["seconds"] = s0 + time.time() - t0
             if kept:
                 req = req.model_copy(update={"spots": spots})
+                _redraw(d, j, p2, net2, net2["locked"] + rs, req)  # before the history: see _status
                 d["input"] = req.model_dump()
-                d["output"] = j["output"] = _output(p2, net2, net2["locked"] + rs, req)  # before the history: see _status
                 h.append([round(tr["seconds"], 1), s])
                 _save(f, d)
-    except Exception as err:  # keep what it found and tell the planner
-        j["error"] = f"moving stops stopped: {err}"
-        raise
-    finally:
+    finally:  # keep what it found
         tr["seconds"] = s0 + time.time() - t0
         _save(f, d)
 
@@ -441,9 +476,11 @@ def train(rid: str, stops: bool = False):
     """Start or resume training a saved run: the GA re-plans its routes or, with stops, the AI also moves its key stops
     onto better roads (slow: a rebuild per try). It runs until paused, however long that is."""
     with start_lock:
-        if _robust_lock.locked():  # as in design: training would score with a scenario's demand constants
-            raise HTTPException(409, "a range check is running, try again in a few minutes")
-        if rid not in jobs or not jobs[rid]["thread"].is_alive():
+        if busy["range"]:
+            raise HTTPException(409, RANGE)
+        if busy["simulate", rid]:
+            raise HTTPException(409, "the traffic simulation of this design is running, try again when it is done")
+        if not _training(rid):
             f = _path(rid)
             d = json.loads(f.read_text())
             req = DesignRequest(**d["input"])
@@ -454,7 +491,8 @@ def train(rid: str, stops: bool = False):
             d["input"] = req.model_dump()  # older runs get today's defaults (the route-time cap) written down
             d.setdefault("train", {"generation": 0, "seconds": 0.0, "history": []})
             j = {"stop": threading.Event(), "train": d["train"], "output": d["output"], "mode": "stops" if stops else "routes"}
-            j["thread"] = threading.Thread(target=_improve if stops else _train, args=(f, d, p, net, k, lk, req, j), daemon=True)
+            work = (_improve, "moving stops") if stops else (_train, "training")
+            j["thread"] = threading.Thread(target=_job, args=(*work, j, f, d, p, net, k, lk, req), daemon=True)
             jobs[rid] = j
             j["thread"].start()
     return _status(rid)

@@ -910,8 +910,9 @@ def build(bbox, n_stops=60, forced=(), locked=(), headways=HEADWAYS, max_buses=0
 
     time, n_mid = np.full((K, K), np.inf), np.zeros((K, K), int)
     for (a, b), m in mids.items():
-        time[a, b], time[b, a] = T[a, b] + DWELL_MIN * len(m), T[b, a] + DWELL_MIN * len(m)
-        n_mid[a, b] = n_mid[b, a] = len(m)
+        if np.isfinite(T[a, b]) and np.isfinite(T[b, a]):  # a bus drives back too: over 120 min one way is no link
+            time[a, b], time[b, a] = T[a, b] + DWELL_MIN * len(m), T[b, a] + DWELL_MIN * len(m)
+            n_mid[a, b] = n_mid[b, a] = len(m)
 
     zP = R["P"][nodes]
     zpop = np.bincount(cKDTree(zP).query(bP)[1], weights=bpop, minlength=K)
@@ -1015,13 +1016,17 @@ def build(bbox, n_stops=60, forced=(), locked=(), headways=HEADWAYS, max_buses=0
     # Planner routes: consecutive locked stops joined by the quickest stop-graph path.
     _, pred = routes.quickest(p)
     lk, i = [], len(forced)
-    for r in locked:
+    for no, r in enumerate(locked, 1):
         z = planner_zone[i: i + len(r)].tolist()
         i += len(r)
         seq = [z[0]]
         for a, b in zip(z, z[1:]):
-            if a != b and pred[a, b] >= 0:
+            if a != b:
+                if pred[a, b] < 0:
+                    raise ValueError(f"locked route {no}: no road in view joins two of its stops")
                 seq += routes.path(pred, a, b)[1:]
+        if len(seq) < 2:
+            raise ValueError(f"locked route {no}: its stops are all at the same place")
         lk.append(seq)
 
     named = [x for x in pl if x["name"]]
@@ -1111,9 +1116,10 @@ def _repair(p, rs):
 def improve_stops(make, spots, rs, n_routes, stop=lambda: False, seconds=10.0, tries=3):
     """An engineer revising a design on site: move one AI key stop onto another road within 1 km (the best spot for its
     people's walk on each of the `tries` nearest such roads), re-plan the routes around it, keep the move if the whole
-    network gets cheaper: a main road may be worth a longer walk, a side road the other way round. A pass tries every
+    network breaks fewer rules or gets cheaper (routes.rank): a main road may be worth a longer walk, a side road the
+    other way round. A move that loses a route or a main town to join is not kept. A pass tries every
     AI stop, the one whose people walk most first; passes repeat until one keeps nothing (or stop() is true).
-    make(spots) -> (p, net) builds the design for those spots; rs are its routes without the planner's locked ones.
+    make(spots) -> (p, net) builds the design for those spots, ValueError: they do not work (a locked route is cut); rs are its routes without the planner's locked ones.
     Yields (score, spots, routes, p, net, kept) after every try. ponytail: a full rebuild per try (~3 s for the whole
     state); an incremental rebuild of the moved stop's links would be faster."""
     import rl  # here: rl imports this module
@@ -1123,7 +1129,7 @@ def improve_stops(make, spots, rs, n_routes, stop=lambda: False, seconds=10.0, t
     tree = cKDTree(R["P"][cand])
     spots, rs = [int(v) for v in spots], [list(r) for r in rs]
     p, net = make(spots)
-    best = evaluate(p, net["locked"] + rs)["score"]
+    best = routes.rank(p, net["locked"], rs)
 
     def catchments():  # which key stop each home or place door walks to, and how long its people walk
         zm, zone = cKDTree(R["P"][net["nodes"]]).query(net["wP"])
@@ -1149,23 +1155,28 @@ def improve_stops(make, spots, rs, n_routes, stop=lambda: False, seconds=10.0, t
                 if stop():
                     return
                 trial = spots[:i] + [c] + spots[i + 1:]
-                p2, net2 = make(trial)
+                try:
+                    p2, net2 = make(trial)
+                except ValueError:
+                    continue
                 if not np.array_equal(net2["nodes"], np.where(net["nodes"] == v, c, net["nodes"])):
                     continue  # the move merged stops: their numbers no longer match the routes
+                if len(p2.towns) < len(p.towns):
+                    continue  # no stop near a main town any more: the rule to join it would be gone
                 rs2 = _repair(p2, rs)
-                s2 = evaluate(p2, net2["locked"] + rs2)["score"]
-                if best <= s2 < 1.02 * best:  # close: re-plan the routes around the moved stop before judging
+                s2 = routes.rank(p2, net2["locked"], rs2)
+                if s2 >= best and s2[-1] < 1.02 * best[-1]:  # close: re-plan the routes around the moved stop before judging
                     try:
                         seeds = [rs2] + rl.samples(p2, n_routes, 4, net2["locked"])
                     except FileNotFoundError:  # no trained policy
                         seeds = [rs2]
                     rs2 = routes.ga(p2, n_routes, net2["locked"], seconds, seeds=seeds)[len(net2["locked"]):]
-                    s2 = evaluate(p2, net2["locked"] + rs2)["score"]
-                kept = s2 < best
+                    s2 = routes.rank(p2, net2["locked"], rs2)
+                kept = s2 < best and len(rs2) >= len(rs)
                 if kept:
                     best, spots, rs, p, net, moved = s2, trial, rs2, p2, net2, True
                     zone, burden = catchments()  # homes now walk to the moved stop
-                yield best, spots, rs, p, net, kept
+                yield best[-1], spots, rs, p, net, kept
                 if kept:
                     break
         if not moved:
