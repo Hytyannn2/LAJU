@@ -19,3 +19,4 @@ graphify-out/
 .graphifyignore
 Stop GPS Image/
 pitch/
+.impeccable/

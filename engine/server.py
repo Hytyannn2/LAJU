@@ -194,6 +194,25 @@ def basmy_live(minutes: float = 5):
         for b, r in last.items() if r["time"] and (now - datetime.fromisoformat(r["time"])).total_seconds() < minutes * 60]}
 
 
+@app.get("/budget")
+def budget():
+    """The Budget page's numbers, calculated beforehand (budget.py). current: the score version of today's code; when it is not
+    the file's, the page says so."""
+    f = RESULTS / "budget.json"
+    if not f.exists():
+        raise HTTPException(404, "the budget graphs are not calculated yet: run engine/budget.py")
+    return json.loads(f.read_text()) | {"current": SCORE_VERSION}
+
+
+@app.get("/budget/{n}")
+def budget_design(n: int):
+    """The LAJU network behind point n of the Budget page's graphs, drawn as a saved design is."""
+    f = RESULTS / "budget" / budget()["score_version"] / f"net-{n}.json"
+    if not f.exists():
+        raise HTTPException(404, "no such budget design")
+    return json.loads(f.read_text())
+
+
 @app.post("/design")
 def design(req: DesignRequest):
     t0, e0 = time.time(), sim.EVALS

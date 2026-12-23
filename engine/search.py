@@ -34,6 +34,31 @@ def sample(p, n_routes, n=64, seconds=None, locked=(), seed=0, k=16, net=None):
     return sorted(out, key=lambda t: t[0])[:n]  # ponytail: ranks on sim.key only; add planner pools if a task needs them
 
 
+def least(p, rs):
+    """The violation rs has whatever its riders do, never above sim.evaluate's: towns apart, stubs, forks, ends, and the bus-km
+    of its minimum services in the periods they must run. Milliseconds cheaper than a simulation: lns skips a try that already
+    breaks more than the design it must beat. Keep in step with sim._violations."""
+    n = len(rs)
+    mins = [sum(p.time[a, b] for a, b in zip(r, r[1:])) for r in rs]
+    v = sim.apart(p, rs) if len(p.towns) > 1 else 0.0
+    v += (sum(t < p.min_route_min for t in mins) + sum(sim._forks(p, r) for r in rs)) / n
+    if p.rest_end is not None:
+        v += sum((not p.rest_end[r[0]]) + (not p.rest_end[r[-1]]) for r in rs) / (2 * n)
+    if p.budget_km and p.headways:
+        hours = p.period_h or (p.service_hours,)
+        must = sum(h for k, h in enumerate(hours) if k >= len(p.must_run) or p.must_run[k])
+        km, need = p.time if p.km is None else p.km, 0.0
+        for r, t in zip(rs, mins):
+            d = sum(km[a, b] for a, b in zip(r, r[1:]))
+            stops = len(r) + (0 if p.mids is None else int(sum(p.mids[a, b] for a, b in zip(r, r[1:]))))
+            h = p.headways[sim.category(d, stops)]
+            if len(p.towns) > 1 and p.max_route_min and t > p.max_route_min:
+                h = max(h, sim.FAR_HEADWAY)
+            need += 2 * d * must * 60 / sim._clock(h)
+        v += max(0.0, need - p.budget_km) / p.budget_km
+    return v
+
+
 @torch.no_grad()
 def lns(p, n_routes, start, seconds, locked=(), seed=0, k=16, net=None, counts=None):
     """Destroy and repair (plan.md T-B2): drop 1-3 free routes (half the time the least-used per bus), let the policy redraw
@@ -73,9 +98,10 @@ def lns(p, n_routes, start, seconds, locked=(), seed=0, k=16, net=None, counts=N
             t = min(max(len(free) + rng.choice((-1, 0, 1)), max(1, counts[0] - len(locked))), counts[1] - len(locked))
             G, H = graph(len(locked) + t)
         G.lock(locked + kept, np.random.default_rng(rng.randrange(1 << 32)))  # and joins the towns a dropped route joined
-        cand = min(((sim.key(m), rs, m) for rs in rl.rollout(net, G, 1 if len(G.locked) == G.R else k, gen=gen, H=H)[0]
-                    for m in [sim.evaluate(p, rs)]), key=lambda c: c[0])
-        if cand[0] < best:
+        sets = rl.rollout(net, G, 1 if len(G.locked) == G.R else k, gen=gen, H=H)[0]
+        cand = min(((sim.key(m), rs, m) for rs in sets if round(least(p, rs), 6) <= best[0]  # the rest cannot win
+                    for m in [sim.evaluate(p, rs)]), key=lambda c: c[0], default=None)
+        if cand and cand[0] < best:
             best, free, best_m = cand[0], cand[1][len(locked):], cand[2]
     return free
 
@@ -130,5 +156,13 @@ if __name__ == "__main__":  # self-check on Mandl: valid sets, sorted by key, be
     q = replace(p, towns=((0,), (4,), (8,), (12,)), max_transfers=0)  # towns to join without a change: half the pairs miss it
     dt = design(q, 4, seconds=4, seed=1)  # where nothing asks for it
     assert len(dt) == 4 and routes.valid(q, dt) and not sim.apart(q, dt), dt
+    # least() never claims more than sim.evaluate finds, on a timetabled map (score v3) with and without a km budget
+    v3 = replace(q, headways=(30, 30, 60), drive=routes.quickest(p)[0], budget=20.0, min_route_min=15.0,
+                 rest_end=np.arange(len(p.od)) % 2 == 0)
+    tight = replace(v3, budget_km=500.0)
+    for _, rs in res[:8]:
+        for x in (v3, tight):
+            assert least(x, rs) <= sim.evaluate(x, rs)["violation"] + 1e-6, (least(x, rs), rs)
+        assert least(tight, rs) > least(v3, rs), rs
     print("search ok:", len(res), "distinct sets, best key", res[0][0], "-> lns", sim.key(sim.evaluate(p, out)),
           "| free count:", len(fc), "then", len(d0), "routes")

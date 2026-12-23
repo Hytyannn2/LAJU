@@ -1,31 +1,252 @@
 @import "tailwindcss";
 
+/* Look "Papan tanda", the owner's pick (2026-12-23): a blue road sign gives the answer, yellow hexagons number the routes,
+   and the satellite photo fills the page behind them. */
 :root {
-  --background: #0a0a0a;
-  --foreground: #ededed;
-  color-scheme: dark;
+  --panel: #ffffff;
+  --ink: #15202b;
+  --soft: #52606d;
+  --hair: #dde3e8;
+  --edge: #a9b4be;
+  --laju: #0b5cad; /* road-sign blue: a new LAJU network, and the one main button of a page */
+  --basmy: #c2500a; /* BAS.MY as it runs today */
+  --night: #0e1a24;
+  --bad: #a3221a;
+  --r: 6px;
+  color-scheme: light;
+  scrollbar-width: thin;
+  scrollbar-color: var(--edge) transparent;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
+  background: var(--panel);
+  color: var(--ink);
 }
 
-.leaflet-container {
-  background: #0e0e0e;
+.app {
+  position: relative;
+  min-height: 100dvh;
+  font-size: 1.0625rem;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums lining-nums;
+  & :where(a, button, input, select, summary) { font: inherit; color: inherit; }
+  & button, & summary, & a, & select, & input[type="checkbox"] { cursor: pointer; }
+  & button:disabled { cursor: default; opacity: 0.55; }
+  & :focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
+  & ::selection { background: var(--laju); color: #fff; }
+  & h1, & h2 { text-wrap: balance; }
+  & h2, & .card h1 { font-size: 1.3rem; font-weight: 800; line-height: 1.2; }
+  & input:not([type="range"], [type="checkbox"]), & select {
+    min-height: 44px;
+    min-width: 0;
+    padding: 0 10px;
+    font-weight: 700;
+    background: var(--panel);
+    border: 2px solid var(--edge);
+    border-radius: var(--r);
+    &:hover { border-color: var(--soft); }
+    &::placeholder { color: var(--soft); font-weight: 400; }
+  }
+  & input[inputmode="decimal"] { width: 104px; text-align: right; }
+  & input[type="checkbox"] { width: 22px; height: 22px; flex: none; accent-color: var(--laju); }
+  & i { display: inline-block; width: 18px; height: 5px; border-radius: 3px; margin-right: 8px; vertical-align: middle; flex: none; }
+  & i.dot { width: 13px; height: 13px; border-radius: 50%; background: var(--ink); }
+  & i.live { width: 10px; height: 10px; border-radius: 50%; margin: 0 0 0 7px; background: #15803d; box-shadow: 0 0 0 2px #fff; }
+  & summary { min-height: 44px; display: flex; align-items: center; text-decoration: underline; text-decoration-color: var(--edge); text-underline-offset: 4px; list-style: none; &::-webkit-details-marker { display: none; } &:hover { text-decoration-color: currentColor; } }
+  /* a small arrow drawn with borders: points right when folded, down when open */
+  & summary::before { content: ""; width: 9px; height: 9px; margin: 0 11px 0 3px; flex: none; border: solid currentColor; border-width: 0 2.5px 2.5px 0; transform: rotate(-45deg); transition: transform 0.15s; }
+  & details[open] > summary::before { transform: rotate(45deg); }
+  & .soft { color: var(--soft); }
+  & .bad { color: var(--bad); font-weight: 600; }
+  & table { width: 100%; & th, & td { padding: 5px 0 5px 8px; text-align: right; vertical-align: top; } & th { font-weight: 600; } & :is(th, td):first-child { padding-left: 0; text-align: left; font-weight: 400; color: var(--soft); } & tr + tr, & tbody tr { border-top: 1px solid var(--hair); } }
 }
 
-/* A live BAS.MY bus (MapView liveBus): yellow dot, a ring pulsing out of it. */
+/* ---------- frame: one bar, the map, and panels over it ---------- */
+.app > nav {
+  position: relative;
+  z-index: 1100;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 56px;
+  padding: 0 16px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--hair);
+  & b { font-size: 1.5rem; font-weight: 900; margin-right: 18px; }
+  & button { min-height: 44px; display: inline-flex; align-items: center; padding: 0 14px; font-weight: 600; border-radius: var(--r); &:hover { background: #eef2f5; } }
+  & button[aria-current] { background: var(--laju); color: #fff; box-shadow: inset 0 0 0 2px var(--laju), inset 0 0 0 4px #fff; }
+}
+.map { position: relative; z-index: 0; background: var(--night); color: #fff; }
+.mapbar {
+  position: absolute;
+  z-index: 1000;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  & .seg, & > button { box-shadow: 0 3px 12px rgb(0 0 0 / 0.4); }
+  & > button { min-height: 44px; display: inline-flex; align-items: center; padding: 0 14px; font-weight: 600; background: var(--panel); border-radius: 8px; &:hover { background: #eef2f5; } &[aria-pressed="true"] { background: var(--ink); color: #fff; } }
+}
+.card { background: var(--panel); border-radius: 14px; box-shadow: 0 10px 28px rgb(0 0 0 / 0.35); padding: 16px 18px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.notes { position: fixed; z-index: 1400; left: 50%; bottom: 16px; transform: translateX(-50%); width: max-content; max-width: min(92vw, 34rem); display: grid; justify-items: center; gap: 8px; }
+.status {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 18px;
+  font-weight: 600;
+  color: #fff;
+  background: var(--ink);
+  border-radius: 10px;
+  box-shadow: 0 8px 28px rgb(0 0 0 / 0.45);
+  &.failed { background: var(--bad); }
+  & button { min-height: 40px; padding: 0 12px; border: 2px solid currentColor; border-radius: var(--r); &:hover { background: #fff; color: var(--ink); } }
+}
+
+/* ---------- parts ---------- */
+.plate {
+  flex: none;
+  padding: 18px 22px 16px;
+  color: #fff;
+  font-weight: 700;
+  font-size: 1.25rem;
+  line-height: 1.2;
+  background: #0b5cad;
+  border-radius: 14px;
+  box-shadow: inset 0 0 0 5px #0b5cad, inset 0 0 0 8px #fff, 0 10px 28px rgb(0 0 0 / 0.4);
+  & h1 { font-size: 2.35rem; font-weight: 800; line-height: 1.1; display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; & small { font-size: 1.1rem; font-weight: 600; } }
+  & dl { margin-top: 10px; padding-top: 10px; border-top: 3px solid #fff; & div { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; } & dd { font-weight: 800; } }
+  & p + h1 { margin-top: 8px; }
+  & .plus { font-size: 1.0625rem; font-weight: 600; }
+}
+.badge {
+  flex: none;
+  position: relative;
+  z-index: 0;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 31px;
+  padding-top: 2px;
+  font-weight: 800;
+  font-size: 16px;
+  line-height: 1;
+  color: #111;
+  background: #111;
+  clip-path: polygon(25% 0, 75% 0, 100% 50%, 75% 100%, 25% 100%, 0 50%);
+  &::before { content: ""; position: absolute; inset: 2px; background: #ffcb05; clip-path: inherit; z-index: -1; }
+  &.on-map { position: absolute; transform: translate(-50%, -50%); }
+}
+.go { min-height: 50px; padding: 6px 16px; font-weight: 700; color: #fff; background: var(--laju); border-radius: 8px; transition: background-color 0.15s; &:hover:enabled { background: #084a8d; } &:active:enabled { background: #063a70; } }
+.use { min-height: 44px; display: inline-flex; align-items: center; justify-content: center; padding: 4px 14px; font-weight: 700; border: 2px solid var(--edge); border-radius: var(--r); transition: background-color 0.15s, color 0.15s; &:hover:enabled, &:is(a):hover { border-color: var(--ink); background: #eef2f5; } &[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: #fff; } }
+.link { min-height: 44px; text-decoration: underline; text-decoration-color: var(--edge); text-underline-offset: 4px; &:hover:enabled { text-decoration-color: currentColor; } }
+.tick { min-height: 44px; display: inline-flex; align-items: center; gap: 9px; cursor: pointer; }
+.mark { display: grid; justify-items: center; gap: 4px; padding-top: 8px; & i { margin: 0 !important; width: 26px !important; } }
+.seg {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: auto;
+  padding: 3px;
+  background: #e8edf1;
+  border-radius: 8px;
+  & button { min-height: 44px; padding: 4px 10px; font-weight: 600; line-height: 1.15; border-radius: var(--r); transition: background-color 0.15s, color 0.15s; &:hover { background: #d6dee5; } &[aria-checked="true"] { background: var(--ink); color: #fff; } }
+}
+.way { display: flex; gap: 8px; align-items: center; & .seg { flex: 1; } }
+.control {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  & .name { font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  & .typed { display: flex; align-items: center; gap: 8px; & span { width: 60px; } }
+  & .slide { grid-column: 1 / -1; }
+}
+.field { display: flex; align-items: center; justify-content: space-between; gap: 10px; & > span { display: flex; align-items: center; gap: 8px; } & input:not([inputmode]), & select { width: 190px; } }
+.slide {
+  appearance: none;
+  width: 100%;
+  height: 44px;
+  background: none;
+  cursor: pointer;
+  &::-webkit-slider-runnable-track { height: 8px; border-radius: 99px; background: linear-gradient(90deg, var(--laju) var(--at), #cfd7de var(--at)); }
+  &::-moz-range-track { height: 8px; border-radius: 99px; background: linear-gradient(90deg, var(--laju) var(--at), #cfd7de var(--at)); }
+  &::-webkit-slider-thumb { appearance: none; width: 28px; height: 28px; margin-top: -10px; border-radius: 50%; background: #fff; border: 6px solid var(--laju); box-shadow: 0 1px 4px rgb(0 0 0 / 0.4); transition: transform 0.15s; }
+  &::-moz-range-thumb { width: 28px; height: 28px; box-sizing: border-box; border-radius: 50%; background: #fff; border: 6px solid var(--laju); }
+  &:hover::-webkit-slider-thumb { transform: scale(1.12); }
+}
+.help {
+  position: relative;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  font-weight: 700;
+  font-size: 0.95rem !important;
+  line-height: 1 !important;
+  flex: none;
+  &::after { content: ""; position: absolute; inset: -11px; }
+  &:hover { background: var(--ink); color: var(--panel); }
+}
+.pop {
+  margin: auto;
+  max-width: min(26rem, 92vw);
+  padding: 20px 22px;
+  font-weight: 400;
+  color: var(--ink);
+  background: var(--panel);
+  border: 2px solid var(--edge);
+  border-radius: 12px;
+  box-shadow: 0 18px 50px rgb(0 0 0 / 0.45);
+  &::backdrop { background: rgb(14 26 36 / 0.35); }
+  & p + p { margin-top: 10px; }
+  &.menu:popover-open { display: grid; gap: 8px; width: 24rem; }
+}
+.facts {
+  display: grid;
+  gap: 2px;
+  & > div { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+  & dt { color: var(--soft); display: flex; align-items: center; gap: 8px; }
+  & dd { text-align: right; & b { font-size: 1.1rem; } & span { color: var(--soft); } }
+}
+.plot { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; & svg text { font-size: 17px; } }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+/* one route or one saved design a line */
+.list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  & > li { display: flex; align-items: flex-start; gap: 10px; padding: 8px 0; border-top: 1px solid var(--hair); }
+  & > li > input { margin-top: 11px; }
+  & > li > .main { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  & > li > label.main { cursor: pointer; }
+  & > li > .use { width: 90px; }
+  /* opened: the facts use the whole width of the card, under the number and the button (72 px before, 100 px after) */
+  .app:not(.printing) & details.main > :not(summary) { margin: 0 -100px 0 -40px; }
+  & small { display: block; font-size: 1rem; font-weight: 400; color: var(--soft); }
+  & summary { align-items: start; font-weight: 600; text-decoration: none; padding: 8px 0 4px; &:hover { text-decoration: underline; } &::before { margin-top: 7px; } & small { font-weight: 400; } }
+}
+.wait { height: 1.2em; border-radius: 6px; background: #e3e9ee; animation: wait 1.2s ease-in-out infinite alternate; }
+@keyframes wait { to { opacity: 0.45; } }
+
+/* ---------- on the map ---------- */
+.app .leaflet-container { font: inherit; background: var(--night); }
+/* The photo is dimmed and paler, so white edges, yellow numbers and names stay the brightest things on it. */
+.tiles-photo { filter: brightness(1.45) contrast(0.92) saturate(0.95); }
+.tiles-streets { filter: saturate(0.55) brightness(1.02); }
+.app .leaflet-bar { border: 0; border-radius: 8px; box-shadow: 0 3px 12px rgb(0 0 0 / 0.4); overflow: hidden; & a { width: 44px; height: 44px; line-height: 42px; color: var(--ink); background: var(--panel); border-color: var(--hair); font-size: 22px; &:hover { background: #eef2f5; } } }
+.app .map .leaflet-control-attribution { max-width: 100%; font-size: 11px; color: #e7edf2; background: rgb(14 26 36 / 0.7); & a { color: inherit; } }
+.app :is(.leaflet-popup-content, .leaflet-tooltip) { font: inherit; font-size: 1rem; }
+.town { position: absolute; white-space: nowrap; font-weight: 700; font-size: 15px; line-height: 1; transform: translateY(-50%); color: #fff; text-shadow: 0 0 2px #000, 0 0 3px #000, 0 0 5px #000, 0 0 8px #000; }
+.town-r { left: 9px; }
+.town-l { right: 9px; }
+/* A live BAS.MY bus (MapView liveBus): orange dot, a ring pulsing out of it. */
 .basmy-bus {
-  background: #facc15;
-  border: 2px solid #000;
+  background: var(--basmy);
+  border: 2px solid #fff;
   border-radius: 50%;
 }
 .basmy-bus::after {
   content: "";
   position: absolute;
   inset: -2px;
-  border: 2px solid #facc15;
+  border: 2px solid #ff8a3d;
   border-radius: 50%;
   animation: basmy-pulse 1.6s ease-out infinite;
 }
@@ -36,20 +257,67 @@ body {
   }
 }
 
-/* Dark map: OSM tiles inverted, hue turned back so road colours (expressway, main, minor) still read. */
-.dark-tiles {
-  filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%);
+/* ---------- laptop: the map fills the page (MapView WIDE is the same number) ---------- */
+@media (min-width: 1100px) {
+  .app:not(.printing) {
+    --side: 404px;
+    --graph: 440px;
+    height: 100dvh;
+    overflow: hidden;
+    & .map { position: absolute; inset: 56px 0 0; }
+    & .mapbar { left: calc(var(--side) + 32px); top: 72px; }
+    &:has(.right) .mapbar { right: calc(var(--graph) + 32px); }
+    & .left { position: absolute; z-index: 1000; left: 16px; top: 72px; bottom: 16px; width: var(--side); overflow-y: auto; display: flex; flex-direction: column; gap: 12px; border-radius: 14px; & > * { flex: none; } }
+    & .right { position: absolute; z-index: 1000; right: 16px; top: 72px; width: var(--graph); max-height: calc(100dvh - 102px); overflow-y: auto; }
+    & .leaflet-bottom.leaflet-left { left: calc(var(--side) + 22px); bottom: 8px; }
+    & .notes { left: calc(50% + var(--side) / 2); max-width: min(34rem, calc(100% - var(--side) - 170px)); }
+    &.wide { & .notes { left: 50%; } & .mapbar { left: 16px; right: 16px; } & .leaflet-bottom.leaflet-left { left: 6px; } }
+  }
+}
+@media (min-width: 1100px) and (max-width: 1320px) {
+  .app:not(.printing) { --side: 376px; --graph: 396px; }
+}
+/* a short laptop screen: the sign, riders, buses and km a day still fit without scrolling */
+@media (min-width: 1100px) and (max-height: 700px) {
+  .app:not(.printing) {
+    & .left { gap: 8px; & .card { padding: 6px 16px; gap: 3px; } & .seg button { min-height: 38px; } & .slide { height: 28px; } & .typed input, & .field input { min-height: 40px; } }
+    & .plate { padding: 13px 20px 9px; font-size: 1.15rem; & h1 { font-size: 1.9rem; } & dl { margin-top: 6px; padding-top: 6px; & div { padding: 0; } } & p + h1 { margin-top: 0; } }
+  }
+}
+.wide :is(.left, .right) { display: none !important; }
+
+/* ---------- phone and small tablet: the map on top, the panels below it ---------- */
+@media (max-width: 1099px) {
+  .app {
+    & > nav { padding: 0 8px; justify-content: space-between; & b { font-size: 1.2rem; margin: 0 2px; } & button { padding: 0 9px; font-size: 1rem; } }
+    & .map { height: 48dvh; }
+    & .leaflet-bottom.leaflet-left { bottom: 34px; }
+    /* Hide panel sits low on the right, over the sea, so the towns of the north stay in view. */
+    & .mapbar > button:last-child { position: absolute; right: 0; top: calc(48dvh - 98px); }
+    &.wide .mapbar > button:last-child { top: calc(100dvh - 154px); }
+    & .mapbar { left: 8px; top: 64px; right: 8px; & > button { padding: 0 11px; font-size: 1rem; } }
+    & .left, & .right { margin: 12px; }
+    & .left, & .right { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+    & .right { margin-bottom: 80px; }
+    & .seg button { padding: 4px 6px; font-size: 1rem; }
+    & .mapbar .seg button { padding: 4px 10px; }
+    & .seg i { margin-right: 5px; }
+    & .facts dd span { display: block; }
+    &.wide .map { height: calc(100dvh - 56px); }
+  }
 }
 
-@media print {
-  :root {
-    --background: #fff;
-    --foreground: #000;
-    color-scheme: light;
-  }
-  aside * {
-    color: #000 !important;
-    border-color: #999 !important;
-    background: transparent !important;
-  }
+/* ---------- the PDF report ---------- */
+.printing {
+  & nav, & .mapbar, & .noprint, & .notes, & .leaflet-control-zoom { display: none !important; }
+  & .map { height: 600px; }
+  & .left { display: grid; gap: 16px; padding: 16px 0; }
+  & .card { box-shadow: none; padding: 0; }
+  & .plate { print-color-adjust: exact; }
+  & .badge, & i { print-color-adjust: exact; }
+  & li { break-inside: avoid; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after { animation: none !important; transition: none !important; }
 }

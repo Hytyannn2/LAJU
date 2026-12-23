@@ -59,7 +59,17 @@ CHUNK = 20_000        # nodes per batch when re-running the decisions with gradi
 CACHED = 30           # training cities each worker keeps prepared (Graph); more is faster, but ~1-7 MB each
 LIVE_S = 10           # seconds between the live designs of the Kelantan network the website shows while the AI trains
 TARGET = "Phase 3: 64 buses"  # the saved run whose map, routes and buses v2 is judged on: a held-out city, drawn live
+BUS_KMH = 30.0        # km a bus covers in an hour of service, layovers included: turns a bus-km budget into buses (_fleet)
 LOCK_PORT = 47614     # one training at a time: the one holding this local port
+
+
+def _fleet(p):
+    """The buses the policy is told it has: the fleet, or fewer when the day's vehicle-hours or bus-km (E2) pay for fewer.
+    0 in price mode (T-F1): no fleet there, the value of a rider instead."""
+    if p.rider_value:
+        return 0.0
+    h = sum(p.period_h) or p.service_hours
+    return min([p.budget] + [b / h / v for b, v in ((p.budget_vh, 1.0), (p.budget_km, BUS_KMH)) if b])
 
 
 class Graph:
@@ -107,7 +117,7 @@ class Graph:
             near = near / max(near.max(), 1e-9)
         rest = none if p.rest_min is None else np.minimum(p.rest_min, 60) / 60
         hub, rail = (none if x is None else x.astype(float) for x in (p.hubs, p.rail))
-        bud = 0.0 if p.rider_value else p.budget  # price mode (T-F1): no fleet, the value of a rider instead
+        bud = _fleet(p)
         self.bus_min = bud * p.headways[1] if bud and p.headways else float("inf")  # buses x a route's minimum service
         city = [bool(p.headways), p.max_len / 15, (p.max_route_min or 0) / 120, n_routes / 30, bud / 100,
                 bud / max(n_routes, 1) / 10, p.rider_value / 50]
@@ -795,6 +805,12 @@ if __name__ == "__main__":
     assert s.features(s.mask()).shape == (2, G.n, FD)
     p.budget = 100.0
     assert not torch.equal(G.x, Graph(p, 6).x)  # the network reads the buses
+    x, h = Graph(p, 6).x, p.service_hours
+    p.budget_vh, p.budget_km = 200.0 * h, 200.0 * h * BUS_KMH  # enough for 200 buses: the 100 stay
+    assert torch.equal(x, Graph(p, 6).x)
+    p.budget_km = 40.0 * h * BUS_KMH  # E2: the km pay for 40 of the 100, and the network reads 40
+    assert abs(_fleet(p) - 40) < 1e-9 and not torch.equal(x, Graph(p, 6).x)
+    p.budget_vh = p.budget_km = 0.0
     p.rider_value = 25.0  # price mode: no fleet in the features, the rider's value instead
     x = Graph(p, 6).x
     assert x.shape[1] == FS and float(x[0, -1]) == 0.5 and not x[:, -3:-1].any(), x[0]
