@@ -15,7 +15,7 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 
-from sim import UTURN_MIN, _forks, _late, _turns, apart, evaluate, key, quickest
+from sim import _forks, _late, _turns, apart, evaluate, key, quickest
 
 
 def path(pred, i, j):
@@ -108,9 +108,9 @@ def _ways(p, src):
     A, B = np.nonzero(t)
     m = len(A)
     i, j = np.nonzero((B[:, None] == A) & (A[:, None] != B))  # link i, then link j
-    turn = [(a, b, c) in p.uturn for a, b, c in zip(A[i].tolist(), B[i].tolist(), B[j].tolist())]
+    turn = [p.uturn.get(x, 0) for x in zip(A[i].tolist(), B[i].tolist(), B[j].tolist())]
     k, first = np.nonzero(np.asarray(src)[:, None] == A)
-    net = csr_matrix((np.r_[t[A[j], B[j]] + UTURN_MIN * np.array(turn, float), t[A[first], B[first]]],
+    net = csr_matrix((np.r_[t[A[j], B[j]] + np.array(turn, float), t[A[first], B[first]]],
                       (np.r_[i, m + k], np.r_[j, first])), shape=(m + len(src),) * 2)
     mins, pred = dijkstra(net, indices=np.arange(m, m + len(src)), return_predecessors=True)
     best, last = np.full((len(src), len(t)), np.inf), np.full((len(src), len(t)), -1)
@@ -157,8 +157,9 @@ def _joiners(p):
             if r in found or r[::-1] in found:
                 left -= 1
             elif (left > 0 or {r[0], r[-1]} <= set(gates)) and len(set(r)) == len(r) and p.min_len <= len(r) <= p.max_len:
-                f, c = (sum(p.time[x, y] for x, y in zip(q, q[1:])) + _turns(p, r) for q in (r, r[::-1]))
-                if min(f, c) - _turns(p, r) >= p.min_route_min and f <= crooked * D[r[0], r[-1]] and c <= crooked * D[r[-1], r[0]] \
+                turn = [_turns(p, q) for q in (r, r[::-1])]
+                f, c = (sum(p.time[x, y] for x, y in zip(q, q[1:])) + t for q, t in zip((r, r[::-1]), turn))
+                if min(f - turn[0], c - turn[1]) >= p.min_route_min and f <= crooked * D[r[0], r[-1]] and c <= crooked * D[r[-1], r[0]] \
                         and not _forks(p, r) and not (p.max_route_min and _late(p, [r], {"route_min": [f], "route_min_back": [c]})):
                     found[r] = max(f, c)
                     left -= 1
@@ -274,11 +275,16 @@ def _init(p, locked):
     _P, _LOCKED = p, [list(r) for r in locked]
 
 
+def twice(rs):
+    """How many routes of a plan are there already, either way round."""
+    return len(rs) - len({min(tuple(r), tuple(r[::-1])) for r in rs})
+
+
 def rank(p, locked, rs):
     """How good a plan is, smaller is better: (routes held twice, either way round; road rules broken; score)."""
     rs = locked + rs
     m = evaluate(p, rs)
-    return len(rs) - len({min(tuple(r), tuple(r[::-1])) for r in rs}), round(m["violation"], 6), m["score"]
+    return twice(rs), round(m["violation"], 6), m["score"]
 
 
 def _fit(rs):

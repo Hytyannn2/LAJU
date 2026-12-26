@@ -2,8 +2,8 @@
 
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { CircleMarker, MapContainer, Marker, Pane, Polygon, Polyline, Popup, TileLayer, Tooltip, ZoomControl, useMap, useMapEvents } from "react-leaflet";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { MapContainer, Marker, Pane, Polygon, Polyline, Popup, TileLayer, Tooltip, ZoomControl, useMap, useMapEvents } from "react-leaflet";
 import type { BasmyBus, BasmyRoute, BBox, Design, LatLng } from "./Designer";
 
 export type Pad = [number, number, number, number]; // px of the map under the panels: top, right, bottom, left
@@ -130,110 +130,183 @@ function Names() {
   );
 }
 
-// The stops, to click.
+// The stops, to click. Leaflet draws them itself: 575 React components, each with a tooltip and a popup, made every change slow.
 function Stops({ design, visible, colors }: { design: Drawn; visible: (i: number) => boolean; colors: string[] }) {
+  const map = useMap();
+  const [picked, setPicked] = useState<Drawn["stops"][number] | null>(null);
   const names = useMemo(() => new Map(design.stops.map((s) => [s.id, s.name])), [design]);
   const color = (i: number) => colors[i % colors.length];
-  return design.stops.map((s) => {
-    const first = s.routes.find(visible);
-    return (
-      first !== undefined && (
-        <CircleMarker
-          key={s.id}
-          center={[s.lat, s.lng]}
-          radius={s.key ? 6 : 3.5}
-          bubblingMouseEvents={false}
-          pathOptions={{ color: color(first), weight: s.key ? 3 : 2, fillColor: s.key ? "#fff" : "#111", fillOpacity: 1 }}
-        >
-          <Tooltip direction="bottom">
-            <b>{s.name}</b> · {s.key ? "key stop" : "stop"} on a {s.road}
-            <br />
-            Route {s.routes.map((r) => r + 1).join(", ")}
-          </Tooltip>
-          {/* No auto-pan: react-leaflet re-runs it on every re-render (training polls every 2 s), dragging the map back here. */}
-          <Popup autoPan={false} maxWidth={360} maxHeight={320}>
-            <b>{s.name}</b> · {s.key ? "key stop" : "stop"} on a {s.road}
-            {s.routes.map((i) => {
-              const r = design.routes[i];
-              const at = r.stops.flatMap((id, k) => (id === s.id ? [k + 1] : [])); // twice on a route that comes back past it
-              return (
-                <div key={i} className="mt-1">
-                  <span className="mr-1 inline-block h-2.5 w-2.5 rounded-full" style={{ background: color(i) }} />
-                  <b>Route {i + 1}</b> ({names.get(r.stops[0])} to {names.get(r.stops[r.stops.length - 1])}): stop {at.join(" and ")} of{" "}
-                  {r.stops.length} · a bus every {design.metrics.periods?.[i].map((h) => h ?? "–").join(" / ") ?? design.metrics.headway[i]} min
-                  {design.periods && ` (${design.periods.map(([name]) => name).join(" / ")})`}, {design.metrics.buses[i]} buses on the route
-                </div>
-              );
-            })}
-            {s.routes.length > 1 && (
-              <div className="mt-1">
-                All its routes: about {Math.round(s.routes.reduce((n, i) => n + 60 / design.metrics.headway[i], 0))} buses an hour each way
-              </div>
-            )}
-          </Popup>
-        </CircleMarker>
-      )
-    );
-  });
+  useEffect(() => {
+    const dots = L.layerGroup().addTo(map);
+    for (const s of design.stops) {
+      const first = s.routes.find(visible);
+      if (first === undefined) continue;
+      L.circleMarker([s.lat, s.lng], {
+        pane: "stops",
+        radius: s.key ? 6 : 3.5,
+        bubblingMouseEvents: false,
+        color: colors[first % colors.length],
+        weight: s.key ? 3 : 2,
+        fillColor: s.key ? "#fff" : "#111",
+        fillOpacity: 1,
+      })
+        .bindTooltip(
+          () => {
+            const tip = document.createElement("div"); // text, never HTML: the names come from OpenStreetMap
+            const name = tip.appendChild(document.createElement("b"));
+            name.textContent = s.name;
+            tip.append(` · ${s.key ? "key stop" : "stop"} on a ${s.road}`, document.createElement("br"), `Route ${s.routes.map((r) => r + 1).join(", ")}`);
+            return tip;
+          },
+          { direction: "bottom" },
+        )
+        .on("click", (e) => {
+          e.target.closeTooltip(); // it says the same as the popup
+          setPicked(s);
+        })
+        .addTo(dots);
+    }
+    return () => void dots.remove();
+  }, [map, design, visible, colors]);
+  const s = picked && design.stops.includes(picked) && picked.routes.some(visible) ? picked : null;
+  if (!s) return null;
+  return (
+    // No auto-pan: react-leaflet re-runs it on every re-render (training polls every 2 s), dragging the map back here.
+    <Popup key={s.id} pane="popupPane" position={[s.lat, s.lng]} autoPan={false} maxWidth={360} maxHeight={320} eventHandlers={{ remove: () => setPicked((p) => (p === s ? null : p)) }}>
+      <b>{s.name}</b> · {s.key ? "key stop" : "stop"} on a {s.road}
+      {s.routes.map((i) => {
+        const r = design.routes[i];
+        const at = r.stops.flatMap((id, k) => (id === s.id ? [k + 1] : [])); // twice on a route that comes back past it
+        return (
+          <div key={i} className="mt-1">
+            <span className="mr-1 inline-block h-2.5 w-2.5 rounded-full" style={{ background: color(i) }} />
+            <b>Route {i + 1}</b> ({names.get(r.stops[0])} to {names.get(r.stops[r.stops.length - 1])}): stop {at.join(" and ")} of{" "}
+            {r.stops.length} · a bus every {design.metrics.periods?.[i].map((h) => h ?? "–").join(" / ") ?? design.metrics.headway[i]} min
+            {design.periods && ` (${design.periods.map(([name]) => name).join(" / ")})`}, {design.metrics.buses[i]} buses on the route
+          </div>
+        );
+      })}
+      {s.routes.length > 1 && (
+        <div className="mt-1">
+          All its routes: about {Math.round(s.routes.reduce((n, i) => n + 60 / design.metrics.headway[i], 0))} buses an hour each way
+        </div>
+      )}
+    </Popup>
+  );
 }
 
-const busCanvas = L.canvas({ pane: "buses" }); // hundreds of moving dots: one canvas, above the routes and stops
+const busCanvas = L.canvas({ pane: "buses" }); // the moving arrows: a canvas above the routes and stops
 
 // Point at `d` metres along a path, given its cumulative metres `cum`.
 function along(path: LatLng[], cum: number[], d: number): LatLng {
-  let k = 1;
-  while (k < cum.length - 1 && cum[k] < d) k++;
+  let [lo, k] = [0, cum.length - 1]; // cum[lo] < d <= cum[k]
+  while (k - lo > 1) {
+    const mid = (lo + k) >> 1;
+    if (cum[mid] < d) lo = mid;
+    else k = mid;
+  }
   const f = cum[k] > cum[k - 1] ? (d - cum[k - 1]) / (cum[k] - cum[k - 1]) : 0;
   return [path[k - 1][0] + f * (path[k][0] - path[k - 1][0]), path[k - 1][1] + f * (path[k][1] - path[k - 1][1])];
 }
 
-// Buses driving each route out and back at its planned minutes, spaced by its headway. 1 s on screen = 1 min.
-// ponytail: no layover and no traffic; the engine's SUMO run (POST /simulate) is the realistic one.
-function Buses({ design, visible }: { design: Drawn; visible: (i: number) => boolean }) {
-  const [t, setT] = useState(0);
-  useEffect(() => {
-    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return; // each bus is shown, standing still
-    const t0 = performance.now();
-    const id = window.setInterval(() => setT((performance.now() - t0) / 1000), 100);
-    return () => clearInterval(id);
-  }, []);
-  const cums = useMemo(
-    () =>
-      design.routes.map((r) =>
-        r.path.reduce<number[]>((c, p, k) => {
-          const q = r.path[k - 1];
-          c.push(k ? c[k - 1] + Math.hypot((p[0] - q[0]) * 110570, (p[1] - q[1]) * 110800) : 0);
-          return c;
-        }, []),
-      ),
-    [design],
-  );
-  const m = design.metrics;
-  return design.routes.flatMap((r, i) => {
-    if (!visible(i) || r.path.length < 2) return [];
-    const out = Math.max(m.route_min[i], 1);
-    const back = Math.max(m.route_min_back[i], 1);
-    const n = Math.max(1, Math.round((out + back) / m.headway[i]));
-    const cum = cums[i];
-    const len = cum[cum.length - 1];
-    return Array.from({ length: n }, (_, k) => {
-      const p = (t + (k * (out + back)) / n) % (out + back); // minutes into this bus's round trip
-      const d = p < out ? (p / out) * len : (1 - (p - out) / back) * len;
-      return (
-        <CircleMarker
-          key={`b${i}-${k}`}
-          center={along(r.path, cum, d)}
-          radius={5}
-          interactive={false}
-          renderer={busCanvas}
-          pathOptions={{ color: "#000", weight: 2, fillColor: "#ffcb05", fillOpacity: 1 }} // bus yellow: stands out on any route colour
-        />
-      );
-    });
+const metres = (a: LatLng, b: LatLng) => Math.hypot((b[0] - a[0]) * 110570, (b[1] - a[1]) * 110800);
+const pixel = (zoom: number) => (40075017 * Math.cos((5.5 * Math.PI) / 180)) / (256 * 2 ** zoom); // metres a pixel covers in Kelantan
+
+// An arrowhead `size` px long from its middle to its tip, at `at`, pointing from `from` to `to`.
+function arrow(map: L.Map, zoom: number, at: LatLng, from: LatLng, to: LatLng, size: number): LatLng[] {
+  const [c, a, b] = [at, from, to].map((p) => map.project(p, zoom));
+  const way = Math.atan2(b.y - a.y, b.x - a.x);
+  return ([[1, 0], [-0.8, 0.8], [-0.35, 0], [-0.8, -0.8]] as const).map(([x, y]) => {
+    const p = map.unproject([c.x + size * (x * Math.cos(way) - y * Math.sin(way)), c.y + size * (x * Math.sin(way) + y * Math.cos(way))], zoom);
+    return [p.lat, p.lng];
   });
 }
 
-export default function MapView({
+const arrowCanvas = L.canvas({ pane: "arrows" });
+
+// White arrows along each route, from its first stop to its last. One layer, only what is in view, drawn again after each move.
+function Arrows({ design, visible }: { design: Drawn; visible: (i: number) => boolean }) {
+  const map = useMap();
+  useEffect(() => {
+    const layer = L.polygon([], { pane: "arrows", renderer: arrowCanvas, interactive: false, smoothFactor: 0, fillRule: "nonzero", color: "#000", weight: 1, fillColor: "#fff", fillOpacity: 1 }).addTo(map);
+    const draw = () => {
+      const zoom = map.getZoom();
+      const px = pixel(zoom);
+      const view = map.getBounds().pad(0.1);
+      const out: LatLng[][][] = [];
+      design.routes.forEach((r, i) => {
+        if (!visible(i)) return;
+        let next = 45 * px; // metres to the next arrow; then one every 90 px
+        for (let k = 1; k < r.path.length; k++) {
+          const [a, b] = [r.path[k - 1], r.path[k]];
+          const len = metres(a, b);
+          for (; next <= len; next += 90 * px) {
+            const f = next / len;
+            const at: LatLng = [a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])];
+            if (view.contains(at)) out.push([arrow(map, zoom, at, a, b, 7)]);
+          }
+          next -= len;
+        }
+      });
+      layer.setLatLngs(out);
+    };
+    draw();
+    map.on("moveend", draw);
+    return () => {
+      map.off("moveend", draw);
+      layer.remove();
+    };
+  }, [map, design, visible]);
+  return null;
+}
+
+// Buses driving each route out and back at its planned minutes, spaced by its headway. 1 s on screen = 1 min. They move also when the
+// system asks for less motion (Windows "Animation effects" off): the owner's laptop does, and "Moving buses" is the switch for it.
+// One layer moved by a timer, not a React component a bus. ponytail: no layover and no traffic; the engine's SUMO run (POST
+// /simulate) is the realistic one.
+function Buses({ design, visible }: { design: Drawn; visible: (i: number) => boolean }) {
+  const map = useMap();
+  useEffect(() => {
+    const m = design.metrics;
+    const lines = design.routes.flatMap((r, i) => {
+      if (!visible(i) || r.path.length < 2) return [];
+      const cum = [0];
+      for (let k = 1; k < r.path.length; k++) cum.push(cum[k - 1] + metres(r.path[k - 1], r.path[k]));
+      const [out, back] = [Math.max(m.route_min[i], 1), Math.max(m.route_min_back[i], 1)];
+      return [{ path: r.path, cum, out, back, n: Math.max(1, Math.round((out + back) / m.headway[i])) }];
+    });
+    const layer = L.polygon([], { pane: "buses", renderer: busCanvas, interactive: false, smoothFactor: 0, fillRule: "nonzero", color: "#000", weight: 2, fillColor: "#ffcb05", fillOpacity: 1 }).addTo(map); // bus yellow: stands out on any route colour
+    const draw = () => {
+      if (document.hidden) return;
+      const zoom = map.getZoom();
+      const px = pixel(zoom);
+      const view = map.getBounds().pad(0.1);
+      const t = performance.now() / 1000;
+      const shapes: LatLng[][][] = [];
+      for (const { path, cum, out, back, n } of lines) {
+        const len = cum[cum.length - 1];
+        for (let k = 0; k < n; k++) {
+          const p = (t + (k * (out + back)) / n) % (out + back); // minutes into this bus's round trip
+          const d = p < out ? (p / out) * len : (1 - (p - out) / back) * len;
+          const at = along(path, cum, d);
+          if (!view.contains(at)) continue;
+          const [behind, ahead] = [along(path, cum, Math.max(0, d - 4 * px)), along(path, cum, Math.min(len, d + 4 * px))];
+          shapes.push([p < out ? arrow(map, zoom, at, behind, ahead, 12) : arrow(map, zoom, at, ahead, behind, 12)]);
+        }
+      }
+      layer.setLatLngs(shapes);
+    };
+    draw();
+    const id = window.setInterval(draw, 100);
+    return () => {
+      clearInterval(id);
+      layer.remove();
+    };
+  }, [map, design, visible]);
+  return null;
+}
+
+function MapView({
   design,
   colors,
   streets,
@@ -316,6 +389,9 @@ export default function MapView({
           <Tooltip sticky>Route {i + 1}</Tooltip>
         </Polyline>
       ))}
+      <Pane name="arrows" style={{ zIndex: 410, pointerEvents: "none" }}>
+        {design && <Arrows design={design} visible={visible} />}
+      </Pane>
       <Pane name="stops" style={{ zIndex: 420 }}>
         {design && <Stops design={design} visible={visible} colors={colors} />}
       </Pane>
@@ -334,3 +410,5 @@ export default function MapView({
     </MapContainer>
   );
 }
+
+export default memo(MapView); // the page around it changes on every key typed and every map move

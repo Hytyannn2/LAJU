@@ -13,7 +13,8 @@ FREE = (8, 40)  # T-F1 step 4: total route counts the AI may pick when n_routes 
 @torch.no_grad()
 def sample(p, n_routes, n=64, seconds=None, locked=(), seed=0, k=16, net=None):
     """Up to `n` distinct route sets from the policy, drawn k at a time (the very first one greedy), for at most
-    `seconds` if given (one batch always runs). Returns [(sim.key, free routes)], best first; locked routes left out."""
+    `seconds` if given (one batch always runs); a map with fewer plans ends after 20 batches without a new one. Returns
+    [(rl._rank, free routes)], best first; locked routes left out."""
     import rl
 
     if n_routes <= len(locked):
@@ -21,17 +22,18 @@ def sample(p, n_routes, n=64, seconds=None, locked=(), seed=0, k=16, net=None):
     net = net or rl._load()
     G, gen = rl.Graph(p, n_routes, locked), torch.Generator().manual_seed(seed)
     H, end, seen, out = net.encode(G), time.time() + (seconds if seconds is not None else 1e9), set(), []
-    first = True
-    while first or (len(seen) < n and time.time() < end):
+    first, stale = True, 0
+    while first or (len(seen) < n and stale < 20 and time.time() < end):
         sets = rl.rollout(net, G, 1, greedy=True, H=H)[0] if first else []
         sets += rl.rollout(net, G, k - len(sets), gen=gen, H=H)[0]
-        first = False
+        first, stale = False, stale + 1
         for rs in sets:
             sig = tuple(sorted(tuple(r) for r in rs))
             if sig not in seen:
                 seen.add(sig)
-                out.append((sim.key(sim.evaluate(p, rs)), [list(r) for r in rs[len(locked):]]))
-    return sorted(out, key=lambda t: t[0])[:n]  # ponytail: ranks on sim.key only; add planner pools if a task needs them
+                stale = 0
+                out.append((rl._rank(p, rs), [list(r) for r in rs[len(locked):]]))
+    return sorted(out, key=lambda t: t[0])[:n]  # ponytail: ranks on rl._rank only; add planner pools if a task needs them
 
 
 def least(p, rs):
@@ -83,7 +85,7 @@ def lns(p, n_routes, start, seconds, locked=(), seed=0, k=16, net=None, counts=N
     G, H = graph(n_routes)
     end = time.time() + seconds
     best_m = sim.evaluate(p, locked + free)
-    best = sim.key(best_m)
+    best = rl._rank(p, locked + free, best_m)
     while time.time() < end:
         q = rng.randint(1, min(3, len(free)))
         use = best_m.get("route_boardings")
@@ -99,7 +101,7 @@ def lns(p, n_routes, start, seconds, locked=(), seed=0, k=16, net=None, counts=N
             G, H = graph(len(locked) + t)
         G.lock(locked + kept, np.random.default_rng(rng.randrange(1 << 32)))  # and joins the towns a dropped route joined
         sets = rl.rollout(net, G, 1 if len(G.locked) == G.R else k, gen=gen, H=H)[0]
-        cand = min(((sim.key(m), rs, m) for rs in sets if round(least(p, rs), 6) <= best[0]  # the rest cannot win
+        cand = min(((rl._rank(p, rs, m), rs, m) for rs in sets if (routes.twice(rs), round(least(p, rs), 6)) <= best[:2]  # the rest cannot win
                     for m in [sim.evaluate(p, rs)]), key=lambda c: c[0], default=None)
         if cand and cand[0] < best:
             best, free, best_m = cand[0], cand[1][len(locked):], cand[2]
@@ -136,10 +138,10 @@ if __name__ == "__main__":  # self-check on Mandl: valid sets, sorted by key, be
     assert [k for k, _ in res] == sorted(k for k, _ in res)
     import rl
 
-    greedy = sim.key(sim.evaluate(p, rl.rollout(rl._load(), rl.Graph(p, 6), 1, greedy=True)[0][0]))
+    greedy = rl._rank(p, rl.rollout(rl._load(), rl.Graph(p, 6), 1, greedy=True)[0][0])
     assert res[0][0] <= greedy
     out = lns(p, 6, res[0][1], 5)
-    assert routes.valid(p, out) and len(out) == 6 and sim.key(sim.evaluate(p, out)) <= res[0][0], "lns got worse"
+    assert routes.valid(p, out) and len(out) == 6 and rl._rank(p, out) <= res[0][0], "lns got worse"
     t = time.time()
     d = design(p, 6, seconds=6, seed=1)
     assert time.time() - t < 9, "design over budget"
@@ -148,7 +150,7 @@ if __name__ == "__main__":  # self-check on Mandl: valid sets, sorted by key, be
     d2 = design(p, 6, d[:1], seconds=6, seed=1)  # a locked route stays first
     assert len(d2) == 6 and d2[0] == d[0] and routes.valid(p, d2), d2
     fc = lns(p, 6, res[0][1], 5, counts=(4, 8))  # the count may move within 4-8
-    assert 4 <= len(fc) <= 8 and routes.valid(p, fc) and sim.key(sim.evaluate(p, fc)) <= res[0][0], "lns with counts got worse"
+    assert 4 <= len(fc) <= 8 and routes.valid(p, fc) and rl._rank(p, fc) <= res[0][0], "lns with counts got worse"
     t = time.time()
     d0 = design(p, 0, seconds=6, seed=1, free=(4, 8))  # the AI picks the count
     assert time.time() - t < 9, "free-count design over budget"
@@ -164,5 +166,5 @@ if __name__ == "__main__":  # self-check on Mandl: valid sets, sorted by key, be
         for x in (v3, tight):
             assert least(x, rs) <= sim.evaluate(x, rs)["violation"] + 1e-6, (least(x, rs), rs)
         assert least(tight, rs) > least(v3, rs), rs
-    print("search ok:", len(res), "distinct sets, best key", res[0][0], "-> lns", sim.key(sim.evaluate(p, out)),
+    print("search ok:", len(res), "distinct sets, best key", res[0][0], "-> lns", rl._rank(p, out),
           "| free count:", len(fc), "then", len(d0), "routes")

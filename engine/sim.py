@@ -26,14 +26,14 @@ import bisect
 import heapq
 import math
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 
-SCORE_VERSION = "v4.5"  # how evaluate() scores (plan.md T-A6). Any change to the score bumps it and stores the new GOLDEN
+SCORE_VERSION = "v4.7"  # how evaluate() scores (plan.md T-A6). Any change to the score bumps it and stores the new GOLDEN
 # (the self-check fails until then): results, records and training maps of different versions are never mixed.
 # v4.0 2026-11-08: riders only, coverage a floor (COVER_SHORT). v4.1 2026-11-14 (plan.md stage 1): BUS_ASC refitted to
 # today's graph (calib.py), express links stop again to meet the coverage floor (_floor), vehicle-hour and bus-km budgets
@@ -47,11 +47,17 @@ SCORE_VERSION = "v4.5"  # how evaluate() scores (plan.md T-A6). Any change to th
 # a route over min_route_min (_stubs); no route serves both arms of one junction (_forks). The toy has two towns now
 # v4.5 2026-12-20: trips start and end at the key stop nearest their door, no longer all at the one nearest their demand zone's
 # centre (kelantan.build step 4); calibration.json refitted; the toy keeps v4.4's value
-GOLDEN = 238.11121179131976  # the golden toy's scores (self-check) under SCORE_VERSION; v4.1-v4.3's toy: 182.9223213967183 (no towns)
+# v4.6 2026-12-26 (check_score.py): a plan scores the same in any order and from either end; riders get the minutes an express bus
+# saves; a U-turn's minutes on the way back fall after the turn; a route listed twice makes no hub; one more bus in the budget
+# no longer empties the quiet hours; a bus over-full in the busiest hour runs more often or breaks a rule (m["full"])
+# v4.7 2026-12-26 (test_turns.py): a bus turns round only where it can (kelantan.turn_graph): turn signs hold, a U-turn with no room
+# for a bus costs UTURN_MIN, and a turn back at a key stop costs the minutes it really takes (Problem.uturn), each way its own. New
+# stop graph, calibration.json refitted; the toy keeps v4.6's value
+GOLDEN = 235.8958828371108  # the golden toy's scores (self-check) under SCORE_VERSION; v4.4-v4.5: 238.11121179131976; v4.1-v4.3's toy: 182.9223213967183 (no towns)
 EVALS = 0  # evaluate() calls in this process: experiment records count the search effort (plan.md T-A1)
 PEAK_SHARE = 0.1  # share of daily trips in the busiest hour
 LAYOVER_MIN = 10  # turnaround time per round trip
-UTURN_MIN = 10    # a bus cannot U-turn mid-road: time to find a roundabout and come back (calibration knob)
+UTURN_MIN = 10    # minutes a turn a bus cannot make costs: on the spot, or tighter than its turning circle (kelantan.turn_graph; calibration knob)
 FORK_KM = 1.0     # two dead ends nearer than this by road are two arms of one junction: a route serves one (_forks; calibration knob)
 DWELL_MIN = 0.4   # time lost per intermediate stop (Problem.time includes it; express links skip it). 24 s: the median over
 # BAS.MY's 32 route-directions of (GPS trip minutes - minutes at kelantan.ROADS speeds) / stops between (results/dwell.py
@@ -70,6 +76,7 @@ SCORE_SCALE = 1000  # score = SCORE_SCALE / (riders + cover_weight x people near
 CLOCK = (5, 10, 15, 20, 30, 60, 120)  # the headways a route runs (min): each divides an hour or two, so buses can meet
 TIMED_MIN = 5.0   # a change at a hub waits this long, not half the headway: its buses arrive and leave together
 HUB_ROUTES = 3    # a stop where this many routes meet is a hub; at a bus or rail station (Problem.hubs) two are enough
+FULL_TRIES = 2    # times the buses are shared again when the riders they win no longer fit in them; what is left is a rule broken
 PEAK_HOUR = 1.3   # a period's busiest hour carries 1.3x its average hour: no bus may be over-full in it
 REST_END = 0.1   # each route end too far from a rest place (Problem.rest_end) multiplies the score by 1.1: routes end only
                  # where a bus can wait (planner, 2026-10-28). The empty run there alone (rest_min) left 4 of 16 GA routes
@@ -125,7 +132,7 @@ class Problem:
     max_route_min: float = 0.0    # longest one-way trip a route may take (driver shift, reliability), 0 = none
     min_route_min: float = 0.0    # shortest one-way trip a route should take (SHORT), 0 = none
     max_detour: float = 0.0       # a route may take this x the quickest drive between its two ends (no hooks), 0 = none
-    uturn: frozenset = frozenset()  # (a, b, c): going a -> b -> c means turning back at b
+    uturn: dict = field(default_factory=dict)  # (a, b, c) -> minutes: going a -> b -> c means turning back at b, which adds these
     dead: frozenset = frozenset()   # (a, b, c): the way on from b runs back over the way in, one of the two links under FORK_KM
     headways: tuple = ()          # per bus category: a bus at least this often; () = no waiting, no fleet (Mandl convention)
     mids: np.ndarray | None = None  # (n, n) stops along each link, between its two key stops (counted for categories)
@@ -175,15 +182,18 @@ def electric(km, cycle, hours):
     return hours * 60 / cycle * (2 * km - E_CHARGE_KM_MIN * LAYOVER_MIN) <= E_RANGE_KM
 
 
-def _assign(p, routes, heads, wait=1.0, hubs=()):
+def _assign(p, routes, heads, wait=1.0, hubs=(), express=None):
     """Quickest paths over the routes: every boarding waits `wait` x half its route's headway and pays the transfer
     penalty, taken off again for the first boarding; a change at one of the `hubs` waits at most TIMED_MIN (timed
-    transfers). A route whose headway is infinite does not run. -> (minutes between stops (n, n), predecessors over the
-    nodes: stops 0..n-1, one per (route, stop) from n, then each hub's change node, where its buses let riders off)"""
+    transfers). A route whose headway is infinite does not run. express (per route, per link): the link's stops between are
+    skipped, and their dwell with them. A U-turn's minutes fall on the link after the turn, each way. -> (minutes between
+    stops (n, n), predecessors over the nodes: stops 0..n-1, one per (route, stop) from n, then each hub's change node, where
+    its buses let riders off). A trip that starts at a hub has no change there: riders stepped on and off the first bus, or rode
+    a stop and back, for a timed change to a rarer one."""
     n = len(p.od)
     hub = {s: n + sum(len(r) for r in routes) + i for i, s in enumerate(hubs)}
     rows, cols, w, base = [], [], [], n
-    for r, h in zip(routes, heads):
+    for i, (r, h) in enumerate(zip(routes, heads)):
         board = p.transfer_min + wait * h / 2  # every boarding pays this; the first boarding's penalty is removed below
         for k, s in enumerate(r if np.isfinite(h) else ()):
             rows += [s, base + k]
@@ -194,27 +204,61 @@ def _assign(p, routes, heads, wait=1.0, hubs=()):
                 cols.append(base + k)
                 w.append(p.transfer_min + wait * min(TIMED_MIN, h / 2))
             if k:
-                turn = UTURN_MIN if k >= 2 and (r[k - 2], r[k - 1], s) in p.uturn else 0
+                a = r[k - 1]
+                skip = DWELL_MIN * p.mids[a, s] if express and express[i][k - 1] else 0.0
+                turn = p.uturn.get((r[k - 2], a, s), 0) if k >= 2 else 0
+                back = p.uturn.get((r[k + 1], s, a), 0) if k + 1 < len(r) else 0
                 rows += [base + k - 1, base + k]
                 cols += [base + k, base + k - 1]
-                w += [p.time[r[k - 1], s] + turn, p.time[s, r[k - 1]] + turn]
+                w += [p.time[a, s] + turn - skip, p.time[s, a] + back - skip]
         base += len(r)
     rows += list(hub.values())  # off the bus at a hub: arrived there
     cols += list(hub)
     w += [1e-9] * len(hub)
     G = csr_matrix((w, (rows, cols)), shape=(base + len(hub),) * 2)
-    D, P = dijkstra(G, indices=np.arange(n), return_predecessors=True)
+    D, P = np.empty((n, base + len(hub))), np.empty((n, base + len(hub)), np.int32)
+    rest = [s for s in range(n) if s not in hub]
+    D[rest], P[rest] = dijkstra(G, indices=rest, return_predecessors=True)
+    for s, x in hub.items():
+        row = slice(G.indptr[x], G.indptr[x + 1])
+        was, G.data[row] = G.data[row].copy(), np.inf
+        D[s], P[s] = dijkstra(G, indices=s, return_predecessors=True)
+        G.data[row] = was
     return D[:, :n] - p.transfer_min, P
+
+
+PER_ROUTE = ("route_min", "route_min_back", "route_km", "loads", "peak_hour_load", "category", "express", "periods", "headway",
+             "buses", "electric", "route_boardings", "route_direct", "route_change", "pairs")  # the metrics with one entry a route
 
 
 def evaluate(p, routes, detail=False, fixed=None):
     """Metrics for a route set (lists of stop indices). detail=True adds transfers and per-segment bus loads.
     fixed: each route's own headway (a real timetable) instead of the frequencies score v3 sets: one for the whole day
-    or one per period (Problem.period_h; inf = no bus then)."""
+    or one per period (Problem.period_h; inf = no bus then).
+
+    A plan is a set of routes: it is scored in one fixed order, each route from its lower end, and the metrics are handed
+    back in the caller's. Riders with two equally quick buses all take one, and express links and buses go to routes in turn,
+    so the order and the first end moved the score (check_score.py, 2026-12-26)."""
     global EVALS
     EVALS += 1
-    n = len(p.od)
     routes = [list(r) for r in routes if len(r) >= 2]
+    flip = [r[::-1] < r for r in routes]
+    one = [r[::-1] if f else r for r, f in zip(routes, flip)]
+    order = sorted(range(len(one)), key=one.__getitem__)
+    m = _evaluate(p, [one[i] for i in order], detail, None if fixed is None else [fixed[i] for i in order])
+    for x in PER_ROUTE:
+        if x in m:
+            was, m[x] = m[x], [None] * len(one)
+            for i, v in zip(order, was):
+                m[x][i] = v[::-1] if flip[i] and x in ("loads", "express") else v
+    there, back = m["route_min"], m["route_min_back"]
+    m["route_min"], m["route_min_back"] = ([b if f != way else a for a, b, f in zip(there, back, flip)] for way in (False, True))
+    return m
+
+
+def _evaluate(p, routes, detail, fixed):
+    """evaluate() of routes in its fixed order."""
+    n = len(p.od)
     km = p.time if p.km is None else p.km
     route_km = [float(sum(km[a, b] for a, b in zip(r, r[1:]))) for r in routes]
     if p.headways:
@@ -240,7 +284,7 @@ def evaluate(p, routes, detail=False, fixed=None):
     m = {
         "unserved": float(1 - served / total) if total else 0.0,
         "route_min": [float(sum(p.time[a, b] for a, b in zip(r, r[1:])) + _turns(p, r)) for r in routes],
-        "route_min_back": [float(sum(p.time[b, a] for a, b in zip(r, r[1:])) + _turns(p, r)) for r in routes],
+        "route_min_back": [float(sum(p.time[b, a] for a, b in zip(r, r[1:])) + _turns(p, r[::-1])) for r in routes],
         "route_km": route_km,
         "total_km": sum(route_km),
     }
@@ -435,7 +479,8 @@ def _violations(p, routes, m):
          "forks": sum(_forks(p, r) for r in routes) / nr,
          "cap": _late(p, routes, m) / (p.max_route_min * nr) if p.max_route_min else 0.0,
          "ends": sum((not p.rest_end[r[0]]) + (not p.rest_end[r[-1]]) for r in routes) / (2 * nr)
-         if p.rest_end is not None else 0.0}
+         if p.rest_end is not None else 0.0,
+         "full": m.get("full", 0.0) / nr}
     m["violations"], m["violation"] = v, float(sum(v.values()))
 
 
@@ -461,8 +506,9 @@ def _share(budget, cycle, rate, floor, hours, km, vh_max=0.0, km_max=0.0, must_r
     that no bus is over-full); then the step to the next shorter headway that saves most waiting per extra bus goes first
     (rate (routes, periods): boardings an hour, x the minutes of half-headway saved: the square-root rule, Newell 1971,
     in whole buses and clock-face steps), while the period's buses fit the budget. One price of a bus all day: a period
-    that never runs short of buses buys only the steps worth as much as the last one the budget allowed in a period that
-    did, so quiet hours run fewer buses ("jimat", the planner, 2026-10-28). cycle (routes,): minutes a round trip takes.
+    that never runs short of buses buys only the steps worth as much as the best one the budget refused in a period that
+    did (until v4.6 the last one it allowed: with one more bus that price could rise, and the quiet hours lost more riders
+    than the peak won), so quiet hours run fewer buses ("jimat", the planner, 2026-10-28). cycle (routes,): minutes a round trip takes.
     -> (headways (routes, periods), buses (routes, periods), buses the floors need beyond the budget). ponytail: with buses
     to spare all day every step that saves any waiting runs; a cost per bus-hour would keep the night lean then.
 
@@ -476,7 +522,17 @@ def _share(budget, cycle, rate, floor, hours, km, vh_max=0.0, km_max=0.0, must_r
     while the riders its shorter wait wins are worth its bus-km."""
     nr, nk = rate.shape
     start = np.maximum(np.searchsorted(CLOCK, floor + 1e-9, side="right") - 1, 0)
-    need = lambda r, i: max(1, math.ceil(cycle[r] / CLOCK[i] - 1e-9))
+    buses = [[max(1, math.ceil(c / h - 1e-9)) for h in CLOCK] for c in cycle]
+    need = lambda r, i: buses[r][i]
+
+    def worth(r, k, i):
+        """What the step from CLOCK[i] to the next shorter headway saves, with the steps after it that need no more buses:
+        counted alone it lost its bus to a step that saves less (one more bus then won fewer riders)."""
+        j = i - 1
+        while j and buses[r][j - 1] == buses[r][i - 1]:
+            j -= 1
+        return rate[r, k] * (CLOCK[i] - CLOCK[j]) / 2
+
     hours, km = np.asarray(hours, float), np.asarray(km, float)
     day_km = lambda r, k, i: 2 * km[r] * hours[k] * 60 / CLOCK[i]  # route r's bus-km in period k at headway CLOCK[i]
     on = np.ones((nr, nk), bool)
@@ -497,12 +553,12 @@ def _share(budget, cycle, rate, floor, hours, km, vh_max=0.0, km_max=0.0, must_r
     def run(k, price):
         i, heap = start[:, k].copy(), []
         b = [need(r, i[r]) if on[r, k] else 0 for r in range(nr)]
-        used, last, short = sum(b), 0.0, False
+        used, short = sum(b), 0.0
 
         def push(r):
             if i[r] > 0 and on[r, k]:
                 db = need(r, i[r] - 1) - b[r]
-                heapq.heappush(heap, (-rate[r, k] * (CLOCK[i[r]] - CLOCK[i[r] - 1]) / 2 / max(db, 1e-9), r, db))
+                heapq.heappush(heap, (-worth(r, k, i[r]) / max(db, 1e-9), r, db))
 
         for r in range(nr):
             push(r)
@@ -511,12 +567,11 @@ def _share(budget, cycle, rate, floor, hours, km, vh_max=0.0, km_max=0.0, must_r
             if -v <= 0 or -v < price:
                 break
             if used + db > budget:
-                short = True  # this step does not fit: the route keeps its headway
+                short = max(short, -v)  # this step does not fit: the route keeps its headway
                 continue
             i[r], b[r], used = i[r] - 1, b[r] + db, used + db
-            last = -v if db else last  # a step that needs no extra bus sets no price
             push(r)
-        return i, b, used, last if short else 0.0
+        return i, b, used, short
 
     if vh_max or km_max or value:  # one queue: the day's vehicle-hours and bus-km are shared by every period
         i, b = start.copy(), np.where(on, nb, 0)
@@ -526,7 +581,7 @@ def _share(budget, cycle, rate, floor, hours, km, vh_max=0.0, km_max=0.0, must_r
         def step(r, k):
             if i[r, k] > 0 and on[r, k]:
                 db = need(r, i[r, k] - 1) - b[r, k]
-                heapq.heappush(heap, (-rate[r, k] * (CLOCK[i[r, k]] - CLOCK[i[r, k] - 1]) / 2 / max(db, 1e-9), r, k, db))
+                heapq.heappush(heap, (-worth(r, k, i[r, k]) / max(db, 1e-9), r, k, db))
 
         for r in range(nr):
             for k in range(nk):
@@ -563,19 +618,20 @@ def _v3(p, routes, cats, floor_h, route_km, fixed=None, detail=False):
     with the motorbike or car, or a lift for people without one (_choose); a trip needing more than max_transfers changes
     takes no bus. Two rounds: every period's trips on the paths at the minimum service, which set the express links and
     each route's riders and loads per period; then each period at the clock-face headways the budget buys (_share), or at
-    the fixed timetable. A change at a hub waits at most TIMED_MIN (a fixed timetable does not time them); a route end
+    the fixed timetable. If the riders that wins do not fit in the busiest hour, the buses are shared again, up to
+    FULL_TRIES times, and the day that breaks the rules least counts; what stays over-full breaks one (m["full"]). A change at a hub waits at most TIMED_MIN (a fixed timetable does not time them); a route end
     away from a rest place costs the empty run there and back (p.rest_min) every round trip. Score = SCORE_SCALE / (riders
     + cover_weight x people near a served stop), times the shape penalties (_shape) and the buses the floors need beyond
-    the budget. ponytail: riders the second round's frequencies win do not change the shares again; the express pattern
+    the budget. ponytail: riders the second round's frequencies win change the shares only where a bus is over-full; the express pattern
     is decided in the first round; a hub times every change there, where a real timetable can time a route at about two."""
     n, nr = len(p.od), len(routes)
     hours = np.array(p.period_h or (p.service_hours,), float)
     od_k = p.od[None] if p.od_k is None else p.od_k
     cap_k = p.captive_k if p.captive_k is not None else None if p.od_captive is None else p.od_captive[None]
     route_min = np.array([sum(p.time[a, b] for a, b in zip(r, r[1:])) + _turns(p, r) for r in routes], float)
-    route_back = np.array([sum(p.time[b, a] for a, b in zip(r, r[1:])) + _turns(p, r) for r in routes], float)
+    route_back = np.array([sum(p.time[b, a] for a, b in zip(r, r[1:])) + _turns(p, r[::-1]) for r in routes], float)
     dead = np.array([0.0 if p.rest_min is None else p.rest_min[r[0]] + p.rest_min[r[-1]] for r in routes])
-    meet = Counter(s for r in routes for s in r)
+    meet = Counter(s for r in {min(tuple(r), tuple(r[::-1])) for r in routes} for s in set(r))  # different routes that stop there
     hubs = [] if fixed is not None else sorted(int(s) for s, c in meet.items()
                                                if c >= HUB_ROUTES or c >= 2 and p.hubs is not None and p.hubs[s])
     express = [[False] * (len(r) - 1) for r in routes]
@@ -586,7 +642,7 @@ def _v3(p, routes, cats, floor_h, route_km, fixed=None, detail=False):
         """Periods ks at the same headways: (T, reach, walk per trip end, bus trips (len(ks), n, n), paths, trips that
         chose the bus before the limit on changes)."""
         if tuple(heads) not in paths_at:
-            paths_at[tuple(heads)] = _assign(p, routes, heads, WAIT_WEIGHT, hubs)
+            paths_at[tuple(heads)] = _assign(p, routes, heads, WAIT_WEIGHT, hubs, express)
         T, P = paths_at[tuple(heads)]
         wz = np.zeros(n) if p.walk is None else p.walk - (p.walk_save * _stopping(n, routes, express)).sum(1)  # minutes per trip end
         reach = np.isfinite(T)
@@ -597,6 +653,7 @@ def _v3(p, routes, cats, floor_h, route_km, fixed=None, detail=False):
         paths = _transfers_and_loads(p, routes, P, reach, chose or 1.0, R)  # drops trips over max_transfers
         return T, reach, wz, np.where(reach, R, 0.0), paths, chose
 
+    seats = np.array([CATEGORIES[c][2] for c in cats], float)[:, None] if cats else np.full((nr, 1), np.inf)
     if fixed is None:  # round 1: the minimum service
         _, _, _, R, paths, _ = ride([_clock(h) for h in floor_h], range(len(hours)))
         if p.mids is not None:
@@ -606,39 +663,60 @@ def _v3(p, routes, cats, floor_h, route_km, fixed=None, detail=False):
             skip = np.array([sum(DWELL_MIN * p.mids[a, b] for (a, b), x in zip(zip(r, r[1:]), e) if x)
                              for r, e in zip(routes, express)])
             route_min, route_back = route_min - skip, route_back - skip
+            paths_at.clear()  # they stopped everywhere
     cycle = route_min + route_back + LAYOVER_MIN + dead  # minutes a round trip takes a bus
     if fixed is None:
         peak = np.array([x.max(0) for x in paths["loads"]]).reshape(nr, len(hours)) / hours * PEAK_HOUR  # busiest hour
-        seats = np.array([CATEGORIES[c][2] for c in cats], float)[:, None]
         floor = np.minimum(np.array(floor_h, float)[:, None], 60 * seats / np.maximum(peak, 1e-9))
-        heads, buses, over, over_vh, over_km = _share(math.inf if p.rider_value else p.budget,
-                                                      cycle, np.array(paths["boardings"]).reshape(nr, len(hours)) / hours,
-                                                      floor, hours, route_km, p.budget_vh, p.budget_km, p.must_run, p.rider_value)
+        rate = np.array(paths["boardings"]).reshape(nr, len(hours)) / hours
+        share = lambda: _share(math.inf if p.rider_value else p.budget, cycle, rate, floor, hours, route_km, p.budget_vh, p.budget_km,
+                               p.must_run, p.rider_value)
+        plan = share()
     else:
         heads = np.broadcast_to(np.array(fixed, float).reshape(nr, -1), (nr, len(hours)))
-        buses, over = np.where(np.isfinite(heads), np.maximum(1, np.ceil(cycle[:, None] / heads - 1e-9)), 0).astype(int), 0
-        over_vh = over_km = 0.0  # a real timetable: what it runs is what it costs (vh_day, bus_km_day)
+        plan = (heads, np.where(np.isfinite(heads), np.maximum(1, np.ceil(cycle[:, None] / heads - 1e-9)), 0).astype(int),
+                0, 0.0, 0.0)  # a real timetable: what it runs is what it costs (vh_day, bus_km_day)
 
-    groups = {}  # round 2: each period at its headways; periods with the same ones share their paths
-    for k in range(len(hours)):
-        groups.setdefault(tuple(heads[:, k]), []).append(k)
-    board, loads = np.zeros((nr, len(hours))), [np.zeros((len(r) - 1, len(hours))) for r in routes]
-    riders = chose = felt = walked = served = direct = change = 0.0
-    by_changes = np.zeros(3)
-    pairs = np.zeros((nr, n, n)) if detail else None  # trips each route carries direct, by key-stop pair
-    for hk, ks in groups.items():
-        T, reach, wz, R, paths, c = ride(list(hk), ks)
-        riders, chose = riders + float(R.sum()), chose + c
-        by_changes += c * np.array([paths["d0"], paths["d1"], paths["d2"]])
-        direct, change = direct + paths["direct"], change + paths["change"]
-        if detail:
-            np.add.at(pairs, paths["direct_od"][:3], paths["direct_od"][3])
-        board[:, ks] = np.array(paths["boardings"]).reshape(nr, len(ks))
-        for x, y in zip(loads, paths["loads"]):
-            x[:, ks] = y
-        felt += float((R * np.where(reach, T + wz[:, None] + wz[None], 0.0)).sum())
-        walked += float((R * (wz[:, None] + wz[None])).sum())
-        served += float(sum(od_k[k][reach].sum() for k in ks))
+    def day(heads):
+        """Round 2: a day at these headways (routes, periods)."""
+        groups = {}  # round 2: each period at its headways; periods with the same ones share their paths
+        for k in range(len(hours)):
+            groups.setdefault(tuple(heads[:, k]), []).append(k)
+        board, loads = np.zeros((nr, len(hours))), [np.zeros((len(r) - 1, len(hours))) for r in routes]
+        riders = chose = felt = walked = served = direct = change = 0.0
+        by_changes = np.zeros(3)
+        pairs = np.zeros((nr, n, n)) if detail else None  # trips each route carries direct, by key-stop pair
+        for hk, ks in groups.items():
+            T, reach, wz, R, paths, c = ride(list(hk), ks)
+            riders, chose = riders + float(R.sum()), chose + c
+            by_changes += c * np.array([paths["d0"], paths["d1"], paths["d2"]])
+            direct, change = direct + paths["direct"], change + paths["change"]
+            if detail:
+                np.add.at(pairs, paths["direct_od"][:3], paths["direct_od"][3])
+            board[:, ks] = np.array(paths["boardings"]).reshape(nr, len(ks))
+            for x, y in zip(loads, paths["loads"]):
+                x[:, ks] = y
+            felt += float((R * np.where(reach, T + wz[:, None] + wz[None], 0.0)).sum())
+            walked += float((R * (wz[:, None] + wz[None])).sum())
+            served += float(sum(od_k[k][reach].sum() for k in ks))
+        return riders, chose, felt, walked, served, direct, change, by_changes, pairs, board, loads
+
+    tries = []  # the buses the budget bought won riders of their own: is there room for them in the busiest hour?
+    while True:
+        heads, _, over, over_vh, over_km = plan
+        out = day(heads)
+        peak = np.array([x.max(0) for x in out[-1]]).reshape(nr, len(hours)) / hours * PEAK_HOUR
+        room = np.where(np.isfinite(heads), 60 * seats / heads, np.inf)
+        full = float(np.maximum(peak / room - 1, 0).max(1, initial=0).sum())  # riders a bus has no room for, as a share of its seats
+        broken = full / max(nr, 1) + sum(x / y for x, y in ((over, p.budget), (over_vh, p.budget_vh), (over_km, p.budget_km)) if y)
+        tries.append((round(broken, 6), -out[0], len(tries), plan, out, full))
+        more = (peak > room * (1 + 1e-9)) & (heads > CLOCK[0])
+        if fixed is not None or len(tries) > FULL_TRIES or not more.any():
+            break
+        floor = np.where(more, np.minimum(floor, 60 * seats / np.maximum(peak, 1e-9)), floor)
+        plan = share()
+    *_, (heads, buses, over, over_vh, over_km), out, full = min(tries, key=lambda x: x[:3])
+    riders, chose, felt, walked, served, direct, change, by_changes, pairs, board, loads = out
     covered = _near(p, routes, express)
     f = np.where(np.isfinite(heads), 60 / heads, 0.0)  # buses an hour each way
     most, fleet_k = buses.max(1, initial=0), buses.sum(0)
@@ -668,11 +746,14 @@ def _v3(p, routes, cats, floor_h, route_km, fixed=None, detail=False):
     m["cost_day"] = C_KM * (m["bus_km_day"] + m["empty_km_day"]) + C_BUS * m["fleet"]  # RM a day; not in the score; in key() in price mode
     if p.rider_value:
         m["net_day"] = riders * p.rider_value - m["cost_day"]  # RM a day (T-F1 price mode)
+    m["full"] = full
     m["over"] = int(over)  # buses the minimum services need beyond the budget
     m["over_vh"], m["over_km"] = over_vh, over_km  # vehicle-hours and bus-km a day they need beyond budget_vh, budget_km
     pen = m["penalties"] = {"fleet": 1 + OVER_BUDGET * over / p.budget} if over else {}
     if over_vh:  # equal resources (plan.md T-A3): each share of the day's budget the minimum services overrun costs as much
         pen["vh"] = 1 + over_vh / p.budget_vh
+    if m["full"] > 0:
+        pen["full"] = 1 + m["full"] / nr
     if over_km:
         pen["bus_km"] = 1 + over_km / p.budget_km
     s = SCORE_SCALE / max(riders + p.cover_weight * covered, 1e-9)
@@ -761,7 +842,8 @@ def _floor(p, routes, express, riders):
 
 
 def _turns(p, r):
-    return UTURN_MIN * sum(t in p.uturn for t in zip(r, r[1:], r[2:]))
+    """Minutes route r loses turning back at its stops, driven this way round (the way back differs: r[::-1])."""
+    return sum(p.uturn.get(t, 0) for t in zip(r, r[1:], r[2:]))
 
 
 def _walk(P, o, d, n, m):
@@ -866,7 +948,7 @@ if __name__ == "__main__":
     m = evaluate(Problem(time=line, od=od, xy=p.xy, max_transfers=1), hops, detail=True)
     assert abs(m["unserved"] - 2 / 12) < 1e-9 and m["loads"][1] == [3.0], m  # 0 <-> 3 off the middle bus too
 
-    turned = Problem(time=line, od=od, xy=p.xy, uturn=frozenset({(0, 1, 2)}))
+    turned = Problem(time=line, od=od, xy=p.xy, uturn={(0, 1, 2): UTURN_MIN})
     assert evaluate(turned, [[0, 1, 2, 3]])["route_min"] == [6.0 + UTURN_MIN]
     assert evaluate(turned, [[0, 1, 2, 3]])["att"] > evaluate(p, [[0, 1, 2, 3]])["att"]
     stub = [evaluate(replace(turned, min_route_min=t), [[0, 1, 2, 3]])["violations"]["short"] for t in (6.0, 7.0)]

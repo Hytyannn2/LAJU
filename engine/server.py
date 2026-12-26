@@ -364,7 +364,7 @@ def _ai(p, net, k, lk, seed):
         import rl
 
         return out + rl.samples(p, k, 16, lk, seed)
-    except FileNotFoundError:  # no trained policy yet
+    except (FileNotFoundError, ValueError):  # no trained policy yet, or no legal route for it to draw: the GA goes on alone
         return out
 
 

@@ -4,7 +4,7 @@ is the sim.py score of the finished set: the same score the GA and the planner s
 can wait (Problem.rest_end), and end only once they run Problem.min_route_min. The network reads the buses to share, so one policy serves any number of buses.
 
 Training (T-F1 step 5, plan.md T-C3): imitate the best found. k route sets are sampled for one city; the best by
-sim.key goes into an archive (one entry per training map, models/archive.json, kept across nights) when it beats the
+_rank goes into an archive (one entry per training map, models/archive.json, kept across nights) when it beats the
 entry there; then one cross-entropy step makes the archive's design likelier (expert iteration, Anthony et al. 2017;
 self-imitation, Oh et al. 2018). Since 2026-12-13 (plan.md T-C5) a few destroy-and-repair moves (search.lns's, T-B2)
 also polish the archive's design, and the step also copies each winning repair as it was made (the kept routes locked);
@@ -30,10 +30,14 @@ map, so the policy learns that city while it searches. The answer is the best ro
 import copy
 import json
 import math
+import os
 import pickle
 import socket
 import sys
+import threading
 import time
+from multiprocessing import parent_process
+from multiprocessing.managers import SyncManager
 from pathlib import Path
 
 import numpy as np
@@ -44,7 +48,7 @@ from torch import nn
 
 import routes
 import sim
-from sim import LAYOVER_MIN, UTURN_MIN, Problem, evaluate
+from sim import LAYOVER_MIN, Problem, _turns, evaluate
 
 HERE = Path(__file__).resolve().parent
 MODEL = HERE / "models" / "route_gnn.pt"
@@ -72,6 +76,16 @@ def _fleet(p):
     return min([p.budget] + [b / h / v for b, v in ((p.budget_vh, 1.0), (p.budget_km, BUS_KMH)) if b])
 
 
+def _rank(p, rs, m=None):
+    """How good a whole plan is, smaller is better: (routes held twice, then sim.key). m: its metrics, if known."""
+    return routes.twice(rs), *sim.key(m or evaluate(p, rs))
+
+
+def _bus_min(p, r):
+    """Minutes a bus takes to run route r there and back, as sim counts them."""
+    return sum(p.time[a, b] + p.time[b, a] for a, b in zip(r, r[1:])) + _turns(p, r) + _turns(p, r[::-1]) + LAYOVER_MIN
+
+
 class Graph:
     """One city, shared by every rollout on it: the quickest stop-to-stop paths (on[e, j] = stops a route gains heading
     from e to j), U-turns, where routes may end, the two propagation operators (road links, trips) and the per-city node
@@ -82,10 +96,11 @@ class Graph:
         D, self.pred = routes.quickest(p)
         self.p, self.R = p, n_routes
         self.lock(locked)
-        U = np.zeros((n, n, n), bool)
-        for a, b, c in p.uturn:
-            U[a, b, c] = True
+        U, M = np.zeros((n, n, n), bool), np.zeros((n, n, n), np.float32)  # where a bus turns back, and the minutes it takes
+        for t, x in p.uturn.items():
+            U[t], M[t] = True, x
         on, hops, first, turns = np.zeros((n, n, n), bool), np.zeros((n, n), int), np.full((n, n), -1), np.zeros((n, n))
+        back = np.zeros((n, n))  # minutes of the same path driven the other way, its turns included
         E, J = np.nonzero(np.isfinite(D) & ~np.eye(n, dtype=bool))
         cur, nxt, live = J.copy(), np.full(len(J), -1), np.ones(len(J), bool)
         while live.any():  # walk every quickest path back at once
@@ -94,8 +109,10 @@ class Graph:
             on[e, J[i], c] = True
             hops[e, J[i]] += 1
             prv = self.pred[e, c]
+            back[e, J[i]] += p.time[c, prv]
             t = x >= 0
-            turns[e[t], J[i][t]] += U[prv[t], c[t], x[t]]
+            turns[e[t], J[i][t]] += M[prv[t], c[t], x[t]]
+            back[e[t], J[i][t]] += M[x[t], c[t], prv[t]]
             end = prv == e
             first[e[end], J[i][end]] = c[end]
             nxt[i], cur[i] = c, prv
@@ -115,7 +132,7 @@ class Graph:
             near = p.cover_cells[:, :n].T @ p.cover_pop
             np.add.at(near, p.cover_links.ravel(), np.repeat(p.cover_cells[:, n:].T @ p.cover_pop, 2))
             near = near / max(near.max(), 1e-9)
-        rest = none if p.rest_min is None else np.minimum(p.rest_min, 60) / 60
+        near_rest = none if p.rest_min is None else np.minimum(p.rest_min, 60) / 60
         hub, rail = (none if x is None else x.astype(float) for x in (p.hubs, p.rail))
         bud = _fleet(p)
         self.bus_min = bud * p.headways[1] if bud and p.headways else float("inf")  # buses x a route's minimum service
@@ -125,18 +142,34 @@ class Graph:
         self.A, self.T = f(A / A.sum(1, keepdims=True)), f(dem / tot[:, None])
         self.dem, self.tot = f(dem), f(tot)
         self.on, self.U, self.first, self.hops = torch.from_numpy(on), torch.from_numpy(U), torch.from_numpy(first), torch.from_numpy(hops)
-        self.minutes = f(np.where(np.isfinite(D), D + UTURN_MIN * turns, np.inf))
-        self.turning = f(UTURN_MIN * turns)  # the U-turns in them: they never help a route reach min_route_min (sim._stubs)
+        self.minutes = f(np.where(np.isfinite(D), D + turns, np.inf))
+        self.turning = f(turns)  # the U-turns in them: they never help a route reach min_route_min (sim._stubs)
+        self.back = f(back)
         fits = (self.hops > 0) & (self.hops + 1 <= p.max_len)
         if p.max_route_min:
-            fits &= self.minutes <= p.max_route_min
-        ends = torch.ones(n, dtype=torch.bool) if p.rest_end is None else torch.from_numpy(np.asarray(p.rest_end, bool))
-        if not (ends & (fits & ends).any(1)).any():  # no two rest places a route can join on this map: end anywhere
-            ends = torch.ones(n, dtype=torch.bool)
-        self.ends, self.can_start = ends, ends & (fits & ends).any(1)
+            fits &= (self.minutes <= p.max_route_min) & (self.back <= p.max_route_min)
+        long = fits & (self.minutes - self.turning >= p.min_route_min)
+        anywhere = torch.ones(n, dtype=torch.bool)
+        rest = anywhere if p.rest_end is None else torch.from_numpy(np.asarray(p.rest_end, bool))
+        for ends, ok in ((rest, long), (rest, fits), (anywhere, fits)):  # no legal route on this map: a short one, or one that ends anywhere
+            self.ends, self.can_start = ends, ends & (ok & ends).any(1)
+            if self.can_start.any():
+                break
+        else:
+            if len(self.locked) < n_routes:
+                raise ValueError(f"no route fits this map: no two stops are joined by road within {p.max_len} stops"
+                                 + (f" and {p.max_route_min:g} minutes each way" if p.max_route_min else ""))
+        self.tail = None
+        if not ends.all() or p.min_route_min:  # may a route that goes from e to j go on to the end z? clean[j, e, z]: yes, without
+            z = self.z = torch.nonzero(ends).flatten()  # driving back through the way from e, or a U-turn at j. tail: the stops from j to z
+            self.tail = self.on[:, z]
+            meet = (self.on.transpose(0, 1).float() @ self.tail.float().transpose(1, 2)) > 0
+            u = self.U[torch.from_numpy(self.pred.T.copy()).long().clamp(min=0)[:, :, None], torch.arange(n)[:, None, None],
+                       self.first[:, z].clamp(min=0)[:, None]]
+            self.clean = (self.hops[:, z] > 0)[:, None] & ~meet & ~u
         leave = lambda t: torch.where(ends, 0.0, t.float().masked_fill((self.hops == 0) | ~ends, float("inf")).amin(1))
         self.rest_hops, self.rest_mins = leave(self.hops), leave(self.minutes)  # to the nearest place a route may end
-        self.x = f(np.column_stack([xy, tot / tot.max(), adj.sum(1) / adj.sum(1).max(), walk, ends.numpy(), rest, hub, rail, near,
+        self.x = f(np.column_stack([xy, tot / tot.max(), adj.sum(1) / adj.sum(1).max(), walk, ends.numpy(), near_rest, hub, rail, near,
                                     np.broadcast_to(city, (n, len(city)))]))
 
 
@@ -156,7 +189,7 @@ class Rollouts:
         self.direct = torch.zeros(k, n, n, dtype=torch.bool)  # stop pairs one route already connects
         self.covered, self.inroute = torch.zeros(k, n, dtype=torch.bool), torch.zeros(k, n, dtype=torch.bool)
         self.end, self.prev = torch.full((k,), -1), torch.full((k,), -1)
-        self.stops, self.mins, self.turned = torch.zeros(k), torch.zeros(k), torch.zeros(k)  # turned: U-turn minutes in mins
+        self.stops, self.mins, self.back, self.turned = (torch.zeros(k) for _ in range(4))  # back: the way back; turned: U-turn minutes in each
         self.meet, self.spent = torch.zeros(k, n), torch.zeros(k)  # routes at each stop (3 make a hub); finished routes' bus-minutes
         self.done = torch.full((k,), len(given))
         self.sets, self.cur = [[list(r) for r in given] for _ in range(k)], [[] for _ in range(k)]
@@ -165,7 +198,7 @@ class Rollouts:
             self.direct[:, ix[:, None], ix] = True
             self.covered[:, ix] = True
             self.meet[:, ix] += 1
-            self.spent += 2 * sum(G.p.time[a, b] for a, b in zip(r, r[1:])) + LAYOVER_MIN
+            self.spent += _bus_min(G.p, r)
 
     @property
     def alive(self):
@@ -182,12 +215,23 @@ class Rollouts:
             e, pv = self.end[r], self.prev[r]
             ok = (G.hops[e] > 0) & ~(G.on[e] & self.inroute[r][:, None, :]).any(-1)  # never back through its own stops
             ok &= self.stops[r][:, None] + G.hops[e] + G.rest_hops <= p.max_len  # room left to reach a place to end
+            go, back, turned = self.mins[r][:, None] + G.minutes[e], self.back[r][:, None] + G.back[e], self.turned[r][:, None] + G.turning[e]
             if p.max_route_min:
-                ok &= self.mins[r][:, None] + G.minutes[e] + G.rest_mins <= p.max_route_min
+                ok &= (go + G.rest_mins <= p.max_route_min) & (back <= p.max_route_min)
             f = G.first[e]
             ok &= ~(G.U[pv.clamp(min=0)[:, None], e[:, None], f.clamp(min=0)] & (pv >= 0)[:, None])  # no U-turn at e
+            may_end = (self.stops[r] >= p.min_len) & G.ends[e] & (self.mins[r] - self.turned[r] >= p.min_route_min)
+            if G.tail is not None:  # only stops where the route may end, or from where one more leg takes it to a legal end
+                z = G.z
+                fin = G.clean[:, e].transpose(0, 1) & ~((G.tail.float() @ self.inroute[r].float().T) > 0).permute(2, 0, 1)
+                fin &= (self.stops[r][:, None] + G.hops[e])[..., None] + G.hops[:, z] <= p.max_len
+                fin &= (go - turned)[..., None] + (G.minutes - G.turning)[:, z] >= p.min_route_min
+                if p.max_route_min:
+                    fin &= (go[..., None] + G.minutes[:, z] <= p.max_route_min) & (back[..., None] + G.back[:, z] <= p.max_route_min)
+                good = ok & ((G.ends & (go - turned >= p.min_route_min)) | fin.any(-1))
+                ok = torch.where(good.any(1, keepdim=True) | may_end[:, None], good, ok)
             m[r, :n] = ok
-            m[r, n] = ((self.stops[r] >= p.min_len) & G.ends[e] & (self.mins[r] - self.turned[r] >= p.min_route_min)) | ~ok.any(1)  # stuck: act cuts it back
+            m[r, n] = may_end | ~ok.any(1)  # stuck: act cuts it back
         m[~self.alive] = False
         m[~self.alive, n] = True
         return m
@@ -208,7 +252,7 @@ class Rollouts:
             hops[r] = G.hops[e] / G.p.max_len
         isend = torch.zeros(self.k, n)
         isend[r, self.end[r]] = 1
-        spent = (self.spent + (2 * self.mins + LAYOVER_MIN) * r) / G.bus_min  # share of the buses the design has taken so far
+        spent = (self.spent + (self.mins + self.back + LAYOVER_MIN) * r) / G.bus_min  # share of the buses the design has taken so far
         glob = torch.stack([self.stops / G.p.max_len, self.mins / G.scale, self.done / G.R, spent], -1)
         return torch.cat([torch.stack([self.covered.float(), self.inroute.float(), isend, m[:, :n].float(), unmet, gain, rel,
                                        mins, hops, self.meet / 3], -1), glob[:, None].expand(-1, n, -1)], -1)
@@ -219,13 +263,19 @@ class Rollouts:
             s, e = int(a[i]), int(self.end[i])
             if e < 0:  # a new route starts here
                 self.cur[i] = [s]
-                self.inroute[i, s], self.end[i], self.stops[i], self.mins[i], self.turned[i] = True, s, 1, 0, 0
+                self.inroute[i, s], self.end[i], self.stops[i] = True, s, 1
             elif s == n:  # the route ends
-                self.sets[i].append(routes.settle(G.p, self.cur[i]))  # one that got stuck: back to its last place to end
-                self.covered[i, self.cur[i]], self.inroute[i] = True, False
-                self.meet[i, self.cur[i]] += 1
-                self.spent[i] += 2 * self.mins[i] + LAYOVER_MIN
+                r = routes.settle(G.p, self.cur[i])  # one that got stuck: back to its last place to end
+                self.sets[i].append(r)
+                if len(r) < len(self.cur[i]):  # the stops cut off have no direct trips after all
+                    self.direct[i] = False
+                    for x in self.sets[i]:
+                        self.direct[i, torch.tensor(x)[:, None], torch.tensor(x)] = True
+                self.covered[i, r], self.inroute[i] = True, False
+                self.meet[i, r] += 1
+                self.spent[i] += _bus_min(G.p, r)
                 self.end[i], self.prev[i], self.cur[i] = -1, -1, []
+                self.stops[i] = self.mins[i] = self.back[i] = self.turned[i] = 0
                 self.done[i] += 1
             else:  # head for s along the quickest path
                 leg = routes.path(G.pred, e, s)[1:]
@@ -235,6 +285,7 @@ class Rollouts:
                 self.end[i], self.prev[i] = s, self.cur[i][-2]
                 self.stops[i] += len(leg)
                 self.mins[i] += G.minutes[e, s]
+                self.back[i] += G.back[e, s]
                 self.turned[i] += G.turning[e, s]
 
 
@@ -290,10 +341,15 @@ def rollout(net, G, k, greedy=False, gen=None, H=None):
 
 
 def learn(net, opt, G, k=16, gen=None):
-    """One REINFORCE step on one city. Returns the k sampled route sets and their scores."""
+    """One REINFORCE step on one city. Returns the k sampled route sets and their metrics. The score decides between sets that
+    break the same rules; one that breaks more (or holds a route twice) never counts as better than one that breaks less."""
     sets, trace = rollout(net, G, k, gen=gen)
-    score = np.array([evaluate(G.p, rs)["score"] for rs in sets])
-    c = np.log(score)
+    ms = [evaluate(G.p, rs) for rs in sets]
+    c = np.log(np.maximum([m["score"] for m in ms], 1e-9))  # nobody travels: a score of 0
+    rules = [_rank(G.p, rs, m)[:2] for rs, m in zip(sets, ms)]
+    for x in sorted(set(rules))[1:]:
+        more = np.array([v >= x for v in rules])
+        c[more] += max(0.0, c[~more].max() + 0.05 - c[more].min())
     adv = torch.from_numpy((c.mean() - c) / max(c.std(), 0.05)).float()  # floor (plan.md T-C1): near-alike samples' luck stays small
     opt.zero_grad()
     H = net.encode(G)
@@ -308,7 +364,7 @@ def learn(net, opt, G, k=16, gen=None):
         loss.backward(retain_graph=i + step < len(trace))
     nn.utils.clip_grad_norm_(net.parameters(), 1.0)
     opt.step()
-    return sets, score
+    return sets, ms
 
 
 def single(trace, b):
@@ -346,7 +402,7 @@ def polish(net, G, key, rs, acts, moves, gen, rng, k=16):
         kept = [x for j, x in enumerate(rts) if j not in drop]
         g.locked = G.locked + [r for r, _ in kept]
         sets, trace = rollout(net, g, k, gen=gen, H=H)
-        keys = [sim.key(evaluate(G.p, x)) for x in sets]
+        keys = [_rank(G.p, x) for x in sets]
         c = min(range(k), key=keys.__getitem__)
         if keys[c] < key:  # ponytail: random routes to drop; search.lns's least-used-per-bus pick if moves rarely win
             key, rep = keys[c], single(trace, c)
@@ -408,20 +464,18 @@ def samples(p, n_routes, k=16, locked=(), seed=0):
 
 
 def design(p, n_routes, locked=(), seconds=0.0, k=32, lr=1e-3, seed=0):
-    """Best route set by score: of k policy samples, or (seconds > 0) of everything active search samples while it
+    """Best route set (_rank: rules first): of k policy samples, or (seconds > 0) of everything active search samples while it
     keeps training the policy on this city for that long."""
     if n_routes <= len(locked):
         return [list(r) for r in locked]
     rs = [list(locked) + s for s in samples(p, n_routes, k, locked, seed)]
-    best = min(((evaluate(p, x)["score"], x) for x in rs), key=lambda t: t[0])
+    best = min(((_rank(p, x), x) for x in rs), key=lambda t: t[0])
     if seconds > 0:
         torch.manual_seed(seed)
         net, G, gen = _load(), Graph(p, n_routes, locked), torch.Generator().manual_seed(seed)
         opt, end = torch.optim.Adam(net.parameters(), lr), time.time() + seconds
         while time.time() < end:
-            sets, score = learn(net, opt, G, 16, gen)
-            if score.min() < best[0]:
-                best = (float(score.min()), sets[int(score.argmin())])
+            best = min([best] + [(_rank(p, x, m), x) for x, m in zip(*learn(net, opt, G, 16, gen))], key=lambda t: t[0])
     return best[1]
 
 
@@ -534,29 +588,30 @@ def frame(net, show):
     import server
 
     G, info, req = show
-    out = server._output(G.p, info, min(_samples(net, G, 8), key=lambda rs: evaluate(G.p, rs)["score"]), req, why=False)
+    rank, rs = min(((_rank(G.p, rs), rs) for rs in _samples(net, G, 8)), key=lambda t: t[0])
+    out = server._output(G.p, info, rs, req, why=False)
     del out["model"]  # the trip matrix, for SUMO: not drawn
+    out["rank"] = list(rank)  # train compares by it
     return out
 
 
-def _write(f, d):
-    """All or nothing, so the engine never reads half a file. Windows refuses while the engine reads it: next time."""
+def _write(f, d, tries=10):
+    """All or nothing, so the engine never reads half a file. -> written? (_swap)"""
     tmp = f.with_suffix(".tmp")
     tmp.write_text(json.dumps(d))
-    try:
-        tmp.replace(f)
-    except PermissionError:
-        pass
+    return _swap(tmp, f, tries)
 
 
-def _swap(tmp, f):
+def _swap(tmp, f, tries=10):
     """tmp replaces f in one step, so nothing ever loads half a file; Windows refuses while OneDrive or the engine reads
-    it: up to 10 tries."""
-    for _ in range(10):
+    it: up to `tries` tries, 0.3 s apart. -> replaced? If not, tmp still holds it."""
+    for _ in range(tries):
         try:
-            return tmp.replace(f)
+            tmp.replace(f)
+            return True
         except PermissionError:
             time.sleep(0.3)
+    return False
 
 
 def cities_file(regime="free"):
@@ -573,10 +628,10 @@ def _checkpoint(net, s):
     CHECKPOINTS.mkdir(parents=True, exist_ok=True)
     f = CHECKPOINTS / f"route_gnn-{time.strftime('%Y%m%d')}-{round(s / 60)}min.pt"
     torch.save(net.state_dict(), f.with_suffix(".part"))
-    _swap(f.with_suffix(".part"), f)  # one step: never half a file; Windows refuses while OneDrive reads it
+    saved = _swap(f.with_suffix(".part"), f)  # one step: never half a file; Windows refuses while OneDrive reads it
     for old in sorted(CHECKPOINTS.glob("route_gnn-*.pt"), key=lambda x: x.stat().st_mtime)[:-KEEP_CHECKPOINTS]:
         old.unlink(missing_ok=True)
-    print(f"        checkpoint {f}", flush=True)
+    print(f"        checkpoint {f}" if saved else f"        checkpoint NOT saved: {f} is in use", flush=True)
     return f
 
 
@@ -610,12 +665,14 @@ def _worker(rank, net, stop, lr, k, seed, threads, steps, evals, maps, archive, 
     """One training process: per map, k samples; their best goes into the archive when it beats the entry there (T-C3);
     the archive's design gets `moves` destroy-and-repair moves (T-C5); one imitation step towards the archive's design
     from scratch plus the winning moves' decisions where they were made (synthetic cities: this visit's best, no
-    archive). The archive keeps the brain's own samples only, never a polished design (see polish)."""
+    archive). The archive keeps the brain's own samples only, never a polished design (see polish). A saved design is scored
+    anew on this map: its key may be from other maps or rules. Ends by itself when the parent is gone."""
+    parent = parent_process()
     torch.set_num_threads(threads)
     cities = pickle.loads(maps.read_bytes())
     rng, gen = np.random.default_rng(seed + rank), torch.Generator().manual_seed(seed + rank)
     opt, graphs, won, polished, counted = torch.optim.Adam(net.parameters(), lr), {}, [], [], sim.EVALS
-    while not stop.is_set():
+    while not stop.is_set() and (parent is None or parent.is_alive()):
         for g in opt.param_groups:  # cosine decay over the night, to a tenth (plan.md T-C1)
             g["lr"] = lr * (0.1 + 0.45 * (1 + math.cos(math.pi * min(frac.value, 1.0))))
         i = None
@@ -627,17 +684,22 @@ def _worker(rank, net, stop, lr, k, seed, threads, steps, evals, maps, archive, 
                 graphs.pop(next(iter(graphs)))  # oldest out: a 16 GB laptop ran out of memory with all 300 kept
             G = graphs[i] if i in graphs else graphs.setdefault(i, Graph(*cities[i]))
         sets, trace = rollout(net, G, k, gen=gen)
-        keys = [sim.key(evaluate(G.p, rs)) for rs in sets]
+        keys = [_rank(G.p, rs) for rs in sets]
         b = min(range(k), key=keys.__getitem__)
         key, tr, rs = keys[b], single(trace, b), sets[b][len(G.locked):]
         old = archive.get(i) if i is not None else None
-        again = None if old is None or key < tuple(old[0]) else replay(G, old[1])
-        if again:  # the archive's design is no worse: it is the one to polish and imitate
-            key, (tr, rs) = tuple(old[0]), again
-        elif i is not None:  # a better design (or the archived one no longer replays under today's rules): the entry
-            archive[i] = (key, [int(t[3]) for t in tr])  # ponytail: two workers on one map at once may keep the worse; rare, no lock
+        again = None if old is None else replay(G, old[1])
+        was = _rank(G.p, G.locked + again[1]) if again else None
+        won.append(again is not None and key < was)
+        if again and not won[-1]:  # the archive's design is no worse: it is the one to polish and imitate
+            key, (tr, rs) = was, again
+        if i is not None:
+            entry = key, [int(t[3]) for t in tr]
+            with steps.get_lock():  # another worker may have saved this map since: the better one stays
+                now = archive.get(i)
+                if now != entry and (now == old or key < tuple(now[0])):
+                    archive[i] = entry
         new = polish(net, G, key, rs, [int(t[3]) for t in tr], moves, gen, rng) if moves else None
-        won.append(old is not None and key < tuple(old[0]))
         polished.append(new is not None)
         imitate(net, opt, G, tr + (new[2] if new else []))
         with steps.get_lock():
@@ -648,6 +710,11 @@ def _worker(rank, net, stop, lr, k, seed, threads, steps, evals, maps, archive, 
         if rank == 0 and len(won) % 100 == 0:
             print(f"        worker 0: of its last 100 maps, {sum(won[-100:])} got a better design in the archive; "
                   f"LNS moves improved the design on {sum(polished[-100:])}", flush=True)
+
+
+def _end_with_parent():
+    """In the process that holds the archive: it ends when the training's own process is gone, even when that one was killed."""
+    threading.Thread(target=lambda: (parent_process().join(), os._exit(0)), daemon=True).start()
 
 
 def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None, awake=True, maps=None, moves=LNS_MOVES):
@@ -682,7 +749,7 @@ def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None,
 
     def held_out(net):
         """(its _grade, what its designs look like on the Kelantan maps: trip-weighted shares, totals)."""
-        best_m = [min((evaluate(G.p, rs) for rs in _samples(net, G, 8)), key=sim.key) for G in val]
+        best_m = [evaluate(G.p, min(_samples(net, G, 8), key=lambda rs: _rank(G.p, rs))) for G in val]
         kel = [(G.p.od.sum(), m) for G, m in zip(val, best_m) if G.p.headways]
         w = np.array([t for t, _ in kel]) / sum(t for t, _ in kel)
         look = {k: float(np.dot(w, [m[k] for _, m in kel])) for k in ("d0", "unserved", "att", "walk")}
@@ -703,15 +770,16 @@ def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None,
     if start:
         net.load_state_dict(_weights(torch.load(start)))
     net.share_memory()
-    af, manager = out.with_name("archive.json"), mp.Manager()
+    af, manager = out.with_name("archive.json"), SyncManager(ctx=mp)
+    manager.start(_end_with_parent)
     a = json.loads(af.read_text()) if af.exists() else {}
     same = a.get("maps") == maps.name and a.get("score_version") == sim.SCORE_VERSION  # else its designs are of other maps
     archive = manager.dict({int(i): (tuple(e[0]), e[1]) for i, e in a["entries"].items()} if same else {})
     print(f"archive: {len(archive)} maps with a best design so far", flush=True)
 
-    def keep_archive():
-        _write(af, {"maps": maps.name, "score_version": sim.SCORE_VERSION, "saved": time.strftime("%Y-%m-%d %H:%M"),
-                    "entries": {str(i): [list(e[0]), e[1]] for i, e in archive.items()}})
+    def keep_archive(tries=10):
+        return _write(af, {"maps": maps.name, "score_version": sim.SCORE_VERSION, "saved": time.strftime("%Y-%m-%d %H:%M"),
+                    "entries": {str(i): [list(e[0]), e[1]] for i, e in archive.items()}}, tries)
 
     steps, evals, stop, frac = mp.Value("i", 0), mp.Value("q", 0), mp.Event(), mp.Value("d", 0.0)
     procs = [mp.Process(target=_worker, args=(r, net, stop, lr, k, seed, max(1, 8 // workers), steps, evals, maps, archive, frac,
@@ -720,6 +788,7 @@ def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None,
         x.start()
     log, live, s, last = {"cities": len(pickle.loads(maps.read_bytes())), "history": [], "found": []}, True, 0.0, time.time()
     checked, kept, replaced = -np.inf, 0.0, 0  # awake seconds at the last held-out check and checkpoint; saves to `out`
+    part, waiting = out.with_suffix(".part"), False  # waiting: a better brain lies in `part`, as `out` was in use
     if awake:
         _awake(True)
     try:
@@ -729,11 +798,12 @@ def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None,
             frac.value = s / (60 * minutes)  # the workers' learning rate follows it
             if s >= 60 * minutes:
                 stop.set()
+            waiting = waiting and not _swap(part, out)
             snap = Net()
             snap.load_state_dict(net.state_dict())  # the workers keep changing net: score, show and save one frozen copy
             now = frame(snap, show)
             shown.update(n=shown["n"] + 1, seconds=round(s), now=now)
-            if "best" not in shown or now["metrics"]["score"] < shown["best"]["metrics"]["score"]:
+            if "best" not in shown or now["rank"] < shown["best"]["rank"]:
                 shown.update(best=now, best_at=round(s))
             _write(server.RL_LIVE, shown)
             if s - kept >= 60 * CHECKPOINT_MIN:
@@ -754,15 +824,23 @@ def train(minutes=60.0, workers=4, lr=2e-4, k=16, seed=0, out=MODEL, start=None,
                         print("        better because its designs changed:", log["found"][-1][1], flush=True)
                     best, seen, replaced = v, look, replaced + 1
                     out.parent.mkdir(exist_ok=True)
-                    torch.save(snap.state_dict(), out.with_suffix(".part"))
-                    _swap(out.with_suffix(".part"), out)  # one step, so the engine never loads half a file; Windows refuses while it reads
+                    torch.save(snap.state_dict(), part)
+                    waiting = not _swap(part, out)  # one step, so the engine never loads half a file; Windows refuses while it reads
                 log.update(running=live, updates=steps.value, seconds=round(s), last=round(v[1], 4), broken=v[0], updated=time.time())
                 _write(out.with_suffix(".json"), log)
             time.sleep(LIVE_S if live else 0)
     finally:
         if awake:
             _awake(False)
-        keep_archive()
+        stop.set()  # after an error too: the program cannot end while a worker trains
+        for x in procs:
+            x.join(120)
+            if x.is_alive():
+                x.terminate()
+        if waiting and not _swap(part, out, 100):
+            print(f"The best brain was NOT saved: {out} is in use. It is in {part}: rename it by hand.", flush=True)
+        if not keep_archive(100):
+            print(f"The best designs were NOT saved: {af} is in use. They are in {af.with_suffix('.tmp')}: rename it by hand.", flush=True)
     experiments.record("train", config, {"best": best[1], "broken": best[0], "replaced": replaced, "updates": steps.value, "awake_s": round(s),
                                          "history": log["history"], "archive": len(archive)},
                        seeds={"torch": seed, "workers": [seed + r for r in range(workers)], "maps": 1, "validation": 999},
@@ -793,7 +871,8 @@ if __name__ == "__main__":
     for e, j in zip(*np.nonzero(np.isfinite(routes.quickest(p)[0]) & ~np.eye(G.n, dtype=bool))):
         pth = routes.path(G.pred, e, j)
         assert G.hops[e, j] == len(pth) - 1 and set(np.flatnonzero(G.on[e, j].numpy())) == set(pth[1:]) and G.first[e, j] == pth[1]
-    sets, score = learn(net, torch.optim.Adam(net.parameters()), G, 8)
+    sets, ms = learn(net, torch.optim.Adam(net.parameters()), G, 8)
+    score = [m["score"] for m in ms]
     for rs in sets:
         m = evaluate(p, rs)
         assert len(rs) == 6 and routes.valid(p, rs) and max(m["route_min"]) <= 25 and m["score"] in score, rs
@@ -840,11 +919,11 @@ if __name__ == "__main__":
     assert l1 < l0, (l0, l1)
     # T-C5: moves beat a greedy design, and their decisions replay to the very routes and score; G stays unlocked
     (rs,), trace = rollout(net, G, 1, greedy=True)
-    key = sim.key(evaluate(p, rs))
+    key = _rank(p, rs)
     new = polish(net, G, key, rs, [int(t[3]) for t in trace], 8, torch.Generator().manual_seed(0), np.random.default_rng(0))
     assert new is not None and new[0] < key, key
     rr = replay(G, new[1])[1]
-    assert sim.key(evaluate(p, rr)) == new[0] and len(rr) == 6 and routes.valid(p, rr) and G.locked == [], rr
+    assert _rank(p, rr) == new[0] and len(rr) == 6 and routes.valid(p, rr) and G.locked == [], rr
     # the repairs to imitate are the moves' decisions where made: kept routes locked (feature -2: share of routes done)
     assert new[2] and float(new[2][0][0][0, 0, -2]) > 0, new[2][0][0][0, 0]
     l0 = imitate(net, opt, G, new[2])  # made on G with routes locked, imitated on G: the same city encoding
@@ -852,7 +931,7 @@ if __name__ == "__main__":
         l1 = imitate(net, opt, G, new[2])
     assert l1 < l0, (l0, l1)
     full = Graph(p, 1, lock)  # every route locked, as when the routes joining the main towns fill a design: nothing to redraw
-    assert polish(net, full, sim.key(evaluate(p, lock)), [], [], 2, torch.Generator(), np.random.default_rng(0)) is None
+    assert polish(net, full, _rank(p, lock), [], [], 2, torch.Generator(), np.random.default_rng(0)) is None
     # the judge that saves a brain: one with a T-shaped route loses to a clean one even at a better score, else cost decides
     clean, fork, worse = {"violation": 0.0, "score": 2.0}, {"violation": 0.05, "score": 1.0}, {"violation": 0.0, "score": 3.0}
     g = [_grade([p, p], [x, clean], [1.0, 1.0]) for x in (clean, worse, fork)]

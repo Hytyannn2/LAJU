@@ -1,7 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import Budget from "./Budget";
 import { call } from "./call";
@@ -464,7 +464,8 @@ export default function Designer() {
     setTab(k);
     if (k === "saved") refreshRuns();
   };
-  const pad: Pad = [80, tab === "budget" && !wide ? 480 : 30, 30, wide ? 30 : 440]; // MapView reads the numbers, not the array
+  const right = tab === "budget" && !wide ? 480 : 30;
+  const pad = useMemo<Pad>(() => [80, right, 30, wide ? 30 : 440], [right, wide]); // one array, or the map is drawn again each time
 
   return (
     <main className={`app${wide ? " wide" : ""}${printing ? " printing" : ""}`}>
@@ -708,7 +709,10 @@ export default function Designer() {
                   <b>Lock</b> keeps a route as it is when you design again.
                 </p>
                 <p>
-                  <b>Moving buses</b>: each yellow dot is a bus. 1 second on screen is 1 minute.
+                  <b>Moving buses</b>: each yellow arrow is a bus, pointing the way it drives. 1 second on screen is 1 minute.
+                </p>
+                <p>
+                  <b>White arrows</b> run from a route&apos;s first stop to its last. The bus comes back the same way. On a road with two sides the line follows only one of them.
                 </p>
               </Help>
             </div>

@@ -23,7 +23,9 @@ import heapq
 import os
 import re
 import shutil
+import struct
 import urllib.request
+import zlib
 from collections import Counter, defaultdict
 from dataclasses import replace
 from functools import lru_cache
@@ -227,6 +229,8 @@ MIN_ROUTE_MIN = 15   # minutes one way a route should take at least (sim.SHORT):
                      # coverage (2026-11-07); BAS.MY's shortest runs 24
 REST_RUN = 10        # minutes there and back a route end may lie from a rest place (5 min each way): GA 5 min on 64 buses
                      # with REST_M instead (2026-10-29): riders 2,907 vs 5,696, people near a stop 21% vs 25%
+BUS_TURN_M = 25      # the room a 12 m bus needs to turn round in one go: its turning circle (_turn_rules; knob)
+UTURN_FROM = 1.0     # minutes, both ways together, that make a detour at a key stop a turn back (build; knob)
 BIG_PARK_M2 = 2500   # a car park this big (~100 cars) has room for a bus to wait
 TOWN_PER_KM2 = 1000  # a home in a population hexagon this dense is "town"
 STOP_M = (400, 800)  # town, rural: how near a stop counts as covered (planner, 2026-10-28)
@@ -336,7 +340,168 @@ def roads():
     R["G"] = csr_matrix((R["minutes"], (R["u"], R["v"])), shape=(N, N))
     R["K"] = csr_matrix((R["km"], (R["u"], R["v"])), shape=(N, N))
     R["P"] = _m(R["lat"], R["lng"])
+    signs, tight = _turn_rules(R)
+    R["E"], R["link"] = turn_graph(R["u"], R["v"], R["minutes"], signs, tight)
     return R
+
+
+def _fields(b):
+    """(field, value) of a protobuf message: an int, or the bytes of anything longer."""
+    i = 0
+
+    def number():
+        nonlocal i
+        x = shift = 0
+        while True:
+            c = b[i]
+            i, x, shift = i + 1, x | (c & 127) << shift, shift + 7
+            if c < 128:
+                return x
+
+    while i < len(b):
+        k = number()
+        n = 0 if k & 7 == 0 else number() if k & 7 == 2 else 8 if k & 7 == 1 else 4
+        yield k >> 3, b[i:i + n] if k & 7 else number()
+        i += n
+
+
+def _ints(b):
+    out, x, shift = [], 0, 0
+    for c in b:
+        x, shift = x | (c & 127) << shift, shift + 7
+        if c < 128:
+            out.append(x)
+            x = shift = 0
+    return out
+
+
+def _signs():
+    """Every turn restriction of the OpenStreetMap extract: (tags, [(role, 0 node / 1 way, id)]). Read from the file itself:
+    GDAL gives a relation's shape but not which road is the "from" and which the "to". Relations stand last in the file."""
+    with open(_download(OSM, CACHE / "malaysia.osm.pbf"), "rb") as fh:
+        blobs = []
+        while h := fh.read(4):
+            size = dict(_fields(fh.read(struct.unpack(">I", h)[0])))[3]
+            blobs.append((fh.tell(), size))
+            fh.seek(size, 1)
+        for at, size in reversed(blobs):
+            fh.seek(at)
+            blob = dict(_fields(fh.read(size)))
+            block = list(_fields(zlib.decompress(blob[3]) if 3 in blob else blob[1]))
+            rel = [r for k, g in block if k == 2 for q, r in _fields(g) if q == 4]
+            if not rel:
+                return
+            text = [x.decode() for _, x in _fields(next(x for k, x in block if k == 1))]
+            for r in rel:
+                r = defaultdict(bytes, _fields(r))
+                tags = {text[k]: text[x] for k, x in zip(_ints(r[2]), _ints(r[3]))}
+                if tags.get("type") == "restriction":
+                    ids = np.cumsum([(x >> 1) ^ -(x & 1) for x in _ints(r[9])]).tolist()  # stored as zigzag steps
+                    yield tags, list(zip([text[k] for k in _ints(r[8])], _ints(r[10]), ids))
+
+
+def _turn_rules(R):
+    """(signs, tight): the turns a bus may not make and the U-turns it has no room for, each the road nodes it runs over,
+    from the one before the junction to the one after it. signs: OpenStreetMap's turn restrictions. tight: from one road
+    back onto itself or its other carriageway, less than BUS_TURN_M beside where it came, at a junction with no roundabout.
+    A sharp turn into another road, which leaves that strip, is not one."""
+    f, size = CACHE / "turns.json", [len(R["lat"]), len(R["u"])]
+    if not f.exists() or json.loads(f.read_text())["roads"] != size:  # node numbers are roads.npz's
+        g = _osm("lines", "highway IN (%s)" % ",".join(f"'{k}'" for k in ROADS))
+        number = {k: i for i, k in enumerate(zip(R["lng"].tolist(), R["lat"].tolist()))}
+        line = {int(i): [number.get(tuple(c)) for c in np.asarray(x.coords)[:, :2].round(7).tolist()] for i, x in zip(g["osm_id"], g.geometry)}
+        out, before = defaultdict(list), defaultdict(list)
+        for a, b in zip(R["u"].tolist(), R["v"].tolist()):
+            out[a].append(b)
+            before[b].append(a)
+        signs = set()
+        for tags, members in _signs():
+            kind = tags.get("restriction:bus", tags.get("restriction", ""))
+            ways = {role: [line[i] for q, t, i in members if q == role and t == 1 and i in line] for role in ("from", "via", "to")}
+            if not kind.startswith(("no_", "only_")) or {"bus", "psv"} & set(tags.get("except", "").split(";")) \
+                    or len(ways["via"]) != sum(q == "via" and t == 1 for q, t, _ in members):
+                continue
+            for a in ways["from"]:
+                for end, come in ((a[0], a[1]), (a[-1], a[-2])):
+                    mid, left = [end], list(ways["via"])
+                    while x := next((x for x in left if mid[-1] in (x[0], x[-1])), None):  # along the "via" roads
+                        left.remove(x)
+                        mid += (x if x[0] == mid[-1] else x[::-1])[1:]
+                    after = {b[1] if b[0] == mid[-1] else b[-2] for b in ways["to"] if mid[-1] in (b[0], b[-1])}
+                    if left or not after:
+                        continue
+                    if kind.startswith("only_"):  # no other way on
+                        after = set(out[mid[-1]]) - after if len(mid) == 1 else ()
+                    signs |= {(come, *mid, x) for x in after}
+        ring = {n for i, t in zip(g["osm_id"], g["other_tags"]) if _tags(t).get("junction") in ("roundabout", "circular") for n in line[int(i)]}
+        P, tight = R["P"], []
+        head = lambda a, b: (P[b] - P[a]) / max(np.linalg.norm(P[b] - P[a]), 1e-9)
+
+        def ahead(way, nx, far):  # the road straight on from the last link of `way`
+            way, run = list(way), 0.0
+            while run < far and (on := [x for x in nx[way[-1]] if x not in way]):
+                way.append(max(on, key=lambda x: head(way[-1], x) @ head(way[-2], way[-1])))
+                run += np.linalg.norm(P[way[-1]] - P[way[-2]])
+            return shapely.LineString(P[way])
+
+        for n in range(size[0]):  # from every way into a junction, on while it stays near, and back
+            if n in ring or len({*out[n], *before[n]}) < 3:
+                continue
+            for a in before[n]:
+                h, todo = head(a, n), [((a, n), 0.0)]
+                while todo:
+                    way, far = todo.pop()
+                    at = way[-1]
+                    for b in out[at]:
+                        if b in way or b in ring:
+                            continue
+                        run, step = far + np.linalg.norm(P[b] - P[at]), P[b] - P[n]
+                        if head(at, b) @ h < -0.7:
+                            gone = ahead((at, b), out, 3 * BUS_TURN_M).interpolate(3 * BUS_TURN_M)
+                            if gone.distance(ahead((n, a), before, 6 * BUS_TURN_M)) < BUS_TURN_M:
+                                tight.append((*way, b))
+                        elif run < 3 * BUS_TURN_M and abs(h[0] * step[1] - h[1] * step[0]) < BUS_TURN_M:
+                            todo.append(((*way, b), run))
+        f.write_text(json.dumps({"roads": size, "signs": sorted(x for x in signs if None not in x), "tight": tight}))
+    d = json.loads(f.read_text())
+    return d["signs"], d["tight"]
+
+
+def turn_graph(u, v, minutes, signs=(), tight=()):
+    """The roads as drives, so that where a bus comes from decides where it can go: (graph, link). A state is a road link
+    just driven (the first len(u) states are the links u -> v), or such a link reached by the first part of one of the turns
+    `signs` (never made) or `tight` (UTURN_MIN more), so the last part is known for what it is. Turning back on the spot is a
+    tight U-turn everywhere, but never half way through a turn that a sign forbids: that would get round the sign.
+    link: the road link each state has just driven."""
+    first = np.searchsorted(u, np.arange(max(u.max(), v.max()) + 2))  # the links are sorted by where they start
+    number = {k: i for i, k in enumerate(zip(u.tolist(), v.tolist()))}
+    rules = {}
+    for turns, cost in ((tight, UTURN_MIN), (signs, np.inf)):
+        for t in turns:
+            t = tuple(number.get(x, -1) for x in zip(t, t[1:]))
+            if -1 not in t:
+                rules[t] = cost
+    part = {t[:k] for t in rules for k in range(2, len(t))}
+    half = {t[:k] for t in rules if rules[t] == np.inf for k in range(2, len(t))}
+    state = {t: len(u) + i for i, t in enumerate(sorted(part))}
+    link = np.r_[np.arange(len(u)), [t[-1] for t in sorted(part)]].astype(int)
+    n = first[v + 1] - first[v]
+    a = np.repeat(np.arange(len(u)), n)
+    b = first[v[a]] + np.arange(len(a)) - np.repeat(np.cumsum(n) - n, n)
+    begins = {t[0] for t in rules}
+    plain = ~np.isin(a, list(begins))
+    a, b = a[plain], b[plain]
+    w = minutes[b] + UTURN_MIN * (v[b] == u[a])
+    more = []
+    for t in [(x,) for x in begins] + list(state):
+        for x in range(first[v[t[-1]]], first[v[t[-1]] + 1]):
+            on = [(*t, x)[k:] for k in range(len(t))]  # what the bus has driven, ever less of it
+            cost = max([rules.get(y, 0) for y in on] + [(np.inf if t in half else UTURN_MIN) if v[x] == u[t[-1]] else 0])
+            if cost < np.inf:
+                more.append((state.get(t, t[0]), next((state[y] for y in on if y in state), x), minutes[x] + cost))
+    i, j, c = np.array(more, float).reshape(-1, 3).T
+    S = len(link)
+    return csr_matrix((np.r_[w, c], (np.r_[a, i.astype(int)], np.r_[b, j.astype(int)])), shape=(S, S)), link
 
 
 def _district(name):
@@ -831,8 +996,8 @@ def build(bbox, n_stops=60, forced=(), locked=(), headways=HEADWAYS, max_buses=0
     town = (hpop / 0.74)[cKDTree(hP).query(bP)[1]] >= TOWN_PER_KM2  # H3 hexagons: 0.74 km2
 
     def graph(nodes):
-        """Steps 2-3 for these key stops -> (T, paths, mids, km, uturn, dead). A key stop on a dual road is a pair of stops, one
-        on each side (sides()): every drive starts and ends at the quicker one."""
+        """Steps 2-3 for these key stops -> (T, paths, mids, km, uturn, dead). A key stop is served in either direction, on a
+        dual road by a stop on each side (sides()): every link starts and ends with the quicker one."""
         K, two = len(nodes), sides(R, nodes)
         zone_of = np.full(N, -1)
         zone_of[two] = np.arange(K)[:, None]
@@ -845,38 +1010,66 @@ def build(bbox, n_stops=60, forced=(), locked=(), headways=HEADWAYS, max_buses=0
         for a, b in np.unique(np.sort(np.column_stack([cu[ok], cv[ok]]), 1), axis=0):
             nb[a].add(b)
             nb[b].add(a)
-        D, paths = np.full((K, 2, K, 2), np.inf), {}  # minutes from each side of a to each side of b
-        for a in range(K):
-            dist, pred = dijkstra(R["G"], indices=two[a], return_predecessors=True, limit=120)
-            D[a] = dist[:, two]
+        # A bus passes a key stop by one of the road links into it, its doors: that is the way it faces, and so the way it
+        # leaves (turn_graph). at: every state that is a drive through a door, the plain link first. A route starts at a key
+        # stop facing any way (its layover has the time to turn): state S + a.
+        doors, S = [np.flatnonzero(np.isin(R["v"], x)).tolist() for x in two], len(R["link"])
+        wide = max(map(len, doors))
+        late = defaultdict(list)
+        for i in range(len(R["u"]), S):
+            late[R["link"][i]].append(i)
+        deep = 1 + max(len(late[x]) for d in doors for x in d)
+        at = np.array([[([x, *late[x]] + [x] * deep)[:deep] for x in (d * wide)[:wide]] for d in doors])
+        off, E = [np.flatnonzero(np.isin(R["u"], x)) for x in two], R["E"]
+        E = csr_matrix((np.r_[E.data, R["minutes"][np.concatenate(off)]], np.r_[E.indices, np.concatenate(off)],
+                        np.r_[E.indptr, E.nnz + np.cumsum([len(x) for x in off])]), shape=(S + K,) * 2)
+        into, out, way = np.full((K, K, wide), np.inf), np.full((K, wide, K), np.inf), {}  # minutes a -> each door of b; each
+        for a in range(K):                                                                 # door of a -> b; the road nodes a -> b
+            dist, pred = dijkstra(E, indices=[S + a, *doors[a]], return_predecessors=True, limit=120)
+            into[a], out[a, : len(doors[a])] = dist[0][at].min(-1), dist[1:, at].min((2, 3))
             # Neighbours and neighbours-of-neighbours: a key stop on a side road must not force a detour into it.
-            for b in {c for x in nb[a] | {a} for c in nb[x]}:
-                if b > a and np.isfinite(D[a, :, b]).any():
-                    i, j = np.unravel_index(np.argmin(D[a, :, b]), (2, 2))
-                    pth = [two[b, j]]
-                    while pth[-1] != two[a, i]:
-                        pth.append(pred[i, pth[-1]])
-                    if not (zone_of[pth[1:-1]] >= 0).any():  # passing another key stop: a-x-b is the real link
-                        paths[a, b] = np.array(pth[::-1])
-        T = D.min((1, 3))
-        # Key stops are mid-block: leaving towards c by the same road node it arrived on from a is a U-turn at b. On one
-        # carriageway every bus does that, so there it is a U-turn where changing sides at b costs real minutes; with no
-        # other side the way round is already in the drive time.
-        exits = defaultdict(list)  # key stop -> (neighbour, first road node towards it)
+            for b in {c for x in nb[a] | {a} for c in nb[x]} - {a}:
+                if np.isfinite(into[a, b]).any():
+                    x, pth = at[b].ravel()[np.argmin(dist[0][at[b]])], []
+                    while x < S:
+                        pth.append(R["v"][R["link"][x]])
+                        x, last = pred[0, x], x
+                    way[a, b] = np.array([*pth, R["u"][R["link"][last]]][::-1])
+        T, paths = into.min(2), {}
+        np.fill_diagonal(T, 0)
+        for a, b in sorted(way):  # one road a link: the quicker way's, unless it passes another key stop (a-x-b is the real link)
+            if a < b and (b, a) in way:  # a bus drives back too: over 120 min one way is no link
+                pth = way[a, b] if T[a, b] <= T[b, a] + 1e-9 else way[b, a][::-1]
+                if not (zone_of[pth[1:-1]] >= 0).any():
+                    paths[a, b] = pth
+        # Going a -> b -> c, the bus comes into b by the link's own road, the one the map draws, and leaves b the way it then
+        # faces: the minutes that adds over the two links alone. From UTURN_FROM there and back it is a turn back at b, which
+        # the AI avoids. A way round into b by its other end, as quick or not, is no part of the link and does not count.
+        # So is every route the map draws out of b over the road it came in by (on a dual road: beside it) for 2 x ACROSS_M or
+        # more, though a bus may drive through for less: a link has one road, and one of its two ways may go by another.
+        exits, line, start = defaultdict(list), {}, {}  # key stop -> its neighbours; (a, b) -> the road; its first metres from a
         for (a, b), pth in paths.items():
-            exits[a].append((b, pth[1]))
-            exits[b].append((a, pth[-2]))
-        into, out = D.min(1), D.min(3)  # a -> each side of b; each side of b -> c
-        cross = lambda a, b, c: (into[a, b] + out[b, :, c]).min() - T[a, b] - T[b, c]  # minutes a -> b -> c adds at b
-        dual = R["G"].minimum(R["G"].T)[nodes].getnnz(1) == 0
-        uturn = frozenset((a, b, c) for b, ex in exits.items() for a, x in ex for c, y in ex if a != c and (
-            cross(a, b, c) + cross(c, b, a) >= UTURN_MIN if dual[b] else x == y))
+            exits[a].append(b)
+            exits[b].append(a)
+            for k, q in (((a, b), pth), ((b, a), pth[::-1])):
+                line[k] = shapely.LineString(R["P"][q])
+                start[k] = shapely.line_interpolate_point(line[k], np.linspace(0, 2 * ACROSS_M, 7))
+        uturn, same = {}, {}
+        for b, ex in exits.items():
+            more = out[b][into[ex, b].argmin(1)][:, ex] - T[b, ex][None]
+            more = np.minimum(more, 60.0)  # no way on within the two hours looked at
+            on = shapely.distance(np.array([start[b, x] for x in ex])[None], np.array([line[b, x] for x in ex])[:, None, None])
+            on = (on < ACROSS_M).all(2) & (shapely.length([line[b, x] for x in ex]) > 2 * ACROSS_M)
+            same[b] = on & on.T
+            for i, j in zip(*np.nonzero((more + more.T >= UTURN_FROM) | same[b])):
+                if i != j:
+                    uturn[ex[i], b, ex[j]] = float(more[i, j])
 
         # 3. Intermediate stops along each link: on stop-able road, spaced by how many people live there.
         ptree, ppl = _people_tree()
         reg, mids, km = set(nodes.tolist()), {}, np.full((K, K), np.inf)
         for (a, b), pth in sorted(paths.items()):
-            cum = np.r_[0, np.cumsum(np.asarray(R["K"][pth[:-1], pth[1:]]).ravel())] * 1000
+            cum = np.r_[0, np.cumsum(np.hypot(*np.diff(R["P"][pth], axis=0).T))]  # metres; not R["K"]: pth may run up a one-way road
             km[a, b] = km[b, a] = cum[-1] / 1000
             nearby = np.array([ppl[ix].sum() for ix in ptree.query_ball_point(R["P"][pth], PEOPLE_NEAR_M)])
             last, mids[a, b] = 0.0, []
@@ -886,17 +1079,10 @@ def build(bbox, n_stops=60, forced=(), locked=(), headways=HEADWAYS, max_buses=0
                     reg.add(v)
                     mids[a, b].append(v)
                     last = cum[k]
-        # 3b. Dead ends: from b on the bus drives back over the road it came in by (on a dual road: beside it). Only where one of
-        # the two links is short, all that sim._forks asks.
-        way = {k: R["P"][q] for (a, b), pth in paths.items() for k, q in (((a, b), pth), ((b, a), pth[::-1]))}
-
-        def back(a, b, c):
-            on = shapely.distance(shapely.points(way[b, c]), shapely.linestrings(way[a, b])) < ACROSS_M
-            run = way[b, c] if on.all() else way[b, c][: on.argmin()]
-            return np.hypot(*np.diff(run, axis=0).T).sum() > 2 * ACROSS_M  # not just a sharp bend
-
-        dead = frozenset(t for b, ex in exits.items() for a, _ in ex for c, _ in ex if a < c and min(km[a, b], km[b, c]) < FORK_KM
-                         and back(a, b, c) and back(c, b, a) for t in ((a, b, c), (c, b, a)))
+        # 3b. Dead ends: from b on the bus drives back over the road it came in by. Only where one of the two links is short, all
+        # that sim._forks asks.
+        dead = frozenset((ex[i], b, ex[j]) for b, ex in exits.items() for i, j in zip(*np.nonzero(same[b]))
+                         if i != j and min(km[ex[i], b], km[b, ex[j]]) < FORK_KM)
         return T, paths, mids, km, uturn, dead
 
     T, paths, mids, km, uturn, dead = graph(nodes)
@@ -910,9 +1096,8 @@ def build(bbox, n_stops=60, forced=(), locked=(), headways=HEADWAYS, max_buses=0
 
     time, n_mid = np.full((K, K), np.inf), np.zeros((K, K), int)
     for (a, b), m in mids.items():
-        if np.isfinite(T[a, b]) and np.isfinite(T[b, a]):  # a bus drives back too: over 120 min one way is no link
-            time[a, b], time[b, a] = T[a, b] + DWELL_MIN * len(m), T[b, a] + DWELL_MIN * len(m)
-            n_mid[a, b] = n_mid[b, a] = len(m)
+        time[a, b], time[b, a] = T[a, b] + DWELL_MIN * len(m), T[b, a] + DWELL_MIN * len(m)
+        n_mid[a, b] = n_mid[b, a] = len(m)
 
     zP = R["P"][nodes]
     zpop = np.bincount(cKDTree(zP).query(bP)[1], weights=bpop, minlength=K)
@@ -996,7 +1181,8 @@ def build(bbox, n_stops=60, forced=(), locked=(), headways=HEADWAYS, max_buses=0
                 cover_weight=COVER_WEIGHT, min_cover=MIN_COVER * float(bpop.sum()), period_h=tuple(b - a for _, a, b in PERIODS), od_k=od, captive_k=cap,
                 hubs=at(HUB_KINDS), rail=at(("rail",)), rest_min=rest_min[nodes], rest_end=rest_end, depot_km=depot_km[nodes])
     p.budget_vh, p.budget_km, p.must_run = float(budget_vh), float(budget_km), tuple(must_run)
-    road = np.where(np.isfinite(T), T, routes.quickest(p)[0])  # T stops at 120 min; beyond, the bus's own quickest
+    two = sides(R, nodes)  # a car turns round where a bus cannot: the quickest road, whatever way it faces
+    road = dijkstra(R["G"], indices=two.ravel())[:, two].reshape(K, 2, K, 2).min((1, 3))
     p.drive = CAR_FACTOR * road + 2 * DRIVE_ACCESS_MIN
 
     # 8. The main towns in view (one a district), which the network must join (sim.apart): the key stops a person in the
@@ -1168,7 +1354,7 @@ def improve_stops(make, spots, rs, n_routes, stop=lambda: False, seconds=10.0, t
                 if s2 >= best and s2[-1] < 1.02 * best[-1]:  # close: re-plan the routes around the moved stop before judging
                     try:
                         seeds = [rs2] + rl.samples(p2, n_routes, 4, net2["locked"])
-                    except FileNotFoundError:  # no trained policy
+                    except (FileNotFoundError, ValueError):  # no trained policy, or no legal route for it to draw
                         seeds = [rs2]
                     rs2 = routes.ga(p2, n_routes, net2["locked"], seconds, seeds=seeds)[len(net2["locked"]):]
                     s2 = routes.rank(p2, net2["locked"], rs2)
@@ -1252,10 +1438,12 @@ if __name__ == "__main__":
     p, net = build((6.0, 102.15, 6.2, 102.35), n_stops=30, forced=forced + arms, locked=[forced + [{"lat": 6.099, "lng": 102.283}]])
     assert _forks(p, [1, 2, 0]) == 1 and not _forks(p, net["locked"][0]), "AEON and KPTM: two arms of one junction (2026-12-19)"
     assert net["names"][0] == "Kota Bharu Centre" and net["planner_snap_m"][0] < 500
-    v, (a, b) = net["nodes"], np.array(sorted(net["mids"])).T  # no link is slower than from one side only, some far quicker
-    lone = dijkstra(R["G"], indices=v)[:, v]
-    won = np.r_[lone[a, b] - p.time[a, b], lone[b, a] - p.time[b, a]] + DWELL_MIN * np.tile([len(net["mids"][x]) for x in zip(a, b)], 2)
-    assert won.min() > -1e-6 and won.max() > 1, (won.min(), won.max())
+    a, b = np.array(sorted(net["mids"])).T  # no bus is quicker than the road itself; where a turn is not allowed it is slower
+    more = np.r_[p.time[a, b], p.time[b, a]] - DWELL_MIN * np.tile(p.mids[a, b], 2) - (np.r_[p.drive[a, b], p.drive[b, a]] - 2 * DRIVE_ACCESS_MIN) / CAR_FACTOR
+    assert more.min() > -1e-6 and more.max() > 0.1, (more.min(), more.max())
+    turn = np.array([p.uturn[a, b, c] + p.uturn[c, b, a] for a, b, c in p.uturn])
+    print(f"turn backs: {len(turn)} ways through a key stop, {np.median(turn):.1f} minutes there and back at the median")
+    assert min(p.uturn.values()) > -1e-6 and (turn >= UTURN_FROM).any(), "a turn back never saves time"
     assert net["locked"][0][0] == 0 and len(net["locked"][0]) >= 2 and routes.valid(p, net["locked"])
     rs = routes.ga(p, 6, locked=net["locked"], seconds=5)
     d = describe(p, net, rs)
