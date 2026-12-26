@@ -11,7 +11,7 @@ cd engine
 
 # terminal 2
 cd web
-npm run dev        # http://localhost:3000
+npm run site       # http://localhost:3000 (builds the fast version first; `npm run dev` while changing the code)
 ```
 
 Data: © OpenStreetMap contributors (ODbL), Kontur Population (CC BY 4.0), OpenDOSM (CC BY 4.0), Microsoft Global ML Building Footprints (ODbL), hospital beds (Ministry of Health via data.gov.my, CC BY 4.0), school enrolment (Ministry of Education via OpenDOSM, CC BY 4.0). Satellite map: Esri World Imagery.

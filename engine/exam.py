@@ -39,7 +39,7 @@ from scipy.spatial import cKDTree
 
 import kelantan
 import routes
-from sim import C_BUS, C_KM, DWELL_MIN, LAYOVER_MIN, RIDER_VALUE, SCORE_VERSION, TIMED_MIN, UTURN_MIN, electric, evaluate, quickest
+from sim import C_BUS, C_KM, DWELL_MIN, LAYOVER_MIN, RIDER_VALUE, SCORE_VERSION, TIMED_MIN, electric, evaluate, quickest
 
 HERE = Path(__file__).resolve().parent
 TARGETS = HERE / "cache" / "exam_places.json"  # the exam's destinations, rebuilt from OSM when deleted
@@ -110,9 +110,10 @@ def expand(p, net, rs, express=None):
             at = dict(zip(pth.tolist(), cum / max(cum[-1], 1e-9)))
             share = np.diff([0.0] + ([] if fast else [at[v] for v in mid]) + [1.0])
             skip = DWELL_MIN * len(mid) if fast else 0.0
-            turn = UTURN_MIN if k and (r[k - 1], x, y) in p.uturn else 0.0
-            if turn:
-                b[-1] += turn  # coming back, the bus turns at x before heading on to r[k - 1]
+            turn = 0.0
+            if k:
+                turn = p.uturn.get((r[k - 1], x, y), 0.0)
+                b[-1] += p.uturn.get((y, x, r[k - 1]), 0.0)  # coming back, the bus turns at x before heading on to r[k - 1]
             f += list((p.time[x, y] - skip) * share)
             f[len(f) - len(share)] += turn
             b += list((p.time[y, x] - skip) * share)
@@ -128,7 +129,8 @@ def transit(seqs, fwd, bwd, heads, S, changes=MAX_CHANGES, hubs=()):
     Every boarding waits half its route's headway (inf: the route does not run), a change at one of the stops `hubs`
     at most TIMED_MIN; a route whose bwd is None runs one way only. The graph has a copy of every stop per number of
     buses boarded so far, so a trip that would need more changes has no path at all (sim.py instead drops a trip whose
-    quickest path needs too many; here a slower path with fewer changes still counts)."""
+    quickest path needs too many; here a slower path with fewer changes still counts). A trip that starts at a hub has no
+    change there: riders stepped on and off the first bus for a timed change to a rarer one (2026-12-26)."""
     L, M = changes + 1, sum(len(s) for s in seqs)
     timed = np.isin(np.arange(S), list(hubs))
     rows, cols, w, base, start = [], [], [], (L + 1) * S, 0
@@ -144,6 +146,14 @@ def transit(seqs, fwd, bwd, heads, S, changes=MAX_CHANGES, hubs=()):
     T, C = np.full((S, S), np.inf), np.zeros((S, S), np.int8)
     for a in range(0, S, 256):
         D = dijkstra(G, indices=np.arange(a, min(a + 256, S)))
+        for s in np.flatnonzero(timed[a:a + 256]) + a:
+            again = [slice(G.indptr[x], G.indptr[x + 1]) for x in range(S + s, L * S, S)]  # boarding at s after a ride
+            was = [G.data[x].copy() for x in again]
+            for x in again:
+                G.data[x] = np.inf
+            D[s - a] = dijkstra(G, indices=s)
+            for x, y in zip(again, was):
+                G.data[x] = y
         lay = np.stack([D[:, l * S:(l + 1) * S] for l in range(1, L + 1)])
         T[a:a + 256], C[a:a + 256] = lay.min(0), lay.argmin(0)
     np.fill_diagonal(T, 0)

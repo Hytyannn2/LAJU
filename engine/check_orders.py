@@ -131,7 +131,7 @@ def ga_maps():
     at = lambda n, *on: np.isin(np.arange(n), on)
     yield "ring", toy(6, RING, max_len=4), [[0, 1]]
     yield "rules", toy(6, RING, max_len=4, max_route_min=9, min_route_min=5, rest_end=at(6, 0, 2, 3, 5), towns=((0,), (5,)),
-                       uturn=frozenset({(1, 2, 3), (3, 2, 1)})), [[0, 1, 2]]
+                       uturn={(1, 2, 3): 10.0, (3, 2, 1): 6.0}), [[0, 1, 2]]
     yield "crossing", toy(5, [(0, 1, 3, 3), (1, 2, 3, 3), (1, 3, 3, 3), (3, 4, 3, 3), (2, 3, 4, 4)], max_len=4, max_route_min=8,
                           rest_end=at(5, 0, 2, 4), towns=((0,), (4,))), [[2, 3]]
     yield "split", toy(6, [(0, 1, 3, 3), (1, 2, 3, 3), (3, 4, 3, 3), (4, 5, 3, 3), (3, 5, 3, 3)], max_len=3,
@@ -261,6 +261,7 @@ def roads(P, ways, no_stop=()):
     for x in sorted(e):
         R["node_name"][x[0]], R["node_cls"][x[0]] = e[x][:2]
     R["G"], R["K"] = (kelantan.csr_matrix((w, (u, v)), shape=(n, n)) for w in (mins, km))
+    R["E"], R["link"] = kelantan.turn_graph(u, v, mins)
     part = kelantan.connected_components(R["G"], connection="strong")[0]
     assert part == 1, "kelantan.roads() keeps one part in which every bus can get back"
     return R
@@ -576,11 +577,11 @@ PLANTED = [
     (1, (routes, "rank", 'round(m["violation"], 6), m', '0, m'), (check_ga, "rules")),
     (2, (routes, "evolve", "scored[:2] + fit(kids)", "fit(kids)"), (check_ga, "ring")),
     (2, (routes, "evolve", "rs = [list(r) for r in rs]\n        k =", "k ="), (check_ga, "ring")),
-    (4, (routes, "rank", "len(rs) - len({min(tuple(r), tuple(r[::-1])) for r in rs})", "0"), (check_ga, "rules")),
+    (4, (routes, "rank", "twice(rs)", "0"), (check_ga, "rules")),
     (5, (routes, "evolve", "if s not in r and (len(r) < 2", "if (len(r) < 2"), (check_ga, "ring")),
     (9, (routes, "evolve", "joined(rest) or joined(range(n))", "joined(rest)"), (check_ga, "split")),
     (3, (kelantan, "build", 'raise ValueError(f"locked route {no}: no road in view joins two of its stops")', "continue"), (check_map, "far")),
-    (5, (kelantan, "build", "if np.isfinite(T[a, b]) and np.isfinite(T[b, a]):", "if True:"), (check_map, "far")),
+    (5, (kelantan, "build", "if a < b and (b, a) in way:", "if a < b:"), (check_map, "far")),
     (7, (kelantan, "build", '"spots": [int(v) for v in pick[len(planner):]]', '"spots": sorted(int(v) for v in pick[len(planner):])'), (check_map, "far")),
     (5, (kelantan, "_repair", "if x in keep:", "if False:"), (check_repair,)),
     (1, (kelantan, "improve_stops", "kept = s2 < best", "kept = s2[-1] < best[-1]"), (check_moves, "town")),
@@ -603,9 +604,8 @@ def plant(module, name, old, new):
         setattr(module, name, real)
 
 
-def run(number):
-    """Job `number` of PARTS + PLANTED (a job holds modules, which cannot go to another process) -> (rule, name, what it found, seconds)."""
-    job = (PARTS + PLANTED)[number]
+def work(job, names=OLD):
+    """One job of PARTS + PLANTED -> (rule, name, what it found, seconds). names: what each planted bug of a model means."""
     rule, bug, part = job if len(job) == 3 and isinstance(job[0], int) else (None, None, job)
     t, rep = time.time(), Report(until=rule)
     with plant(*bug) if isinstance(bug, tuple) else nullcontext(), fast() if part[0] is check_ga else nullcontext():
@@ -619,15 +619,21 @@ def run(number):
             except Caught:
                 pass
     name = " ".join(str(getattr(x, "__name__", x)) for x in part)
-    return rule, f"{name}, planted: {OLD[bug] if bug in OLD else f'{bug[1]}: {bug[2]!r} is now {bug[3]!r}'}" if rule else name, rep, time.time() - t
+    return rule, f"{name}, planted: {names[bug] if bug in names else f'{bug[1]}: {bug[2]!r} is now {bug[3]!r}'}" if rule else name, rep, time.time() - t
 
 
-if __name__ == "__main__":
+def run(number):
+    """Job `number` (a job holds modules, which cannot go to another process)."""
+    return work((PARTS + PLANTED)[number])
+
+
+def main(jobs, run, processes=2):
+    """Runs the jobs whose text holds a word of the command line (all without one); exit code 1 when a rule broke or a planted bug was missed."""
     want = sys.argv[1:]
-    jobs = [i for i, j in enumerate(PARTS + PLANTED) if not want or any(w in str(j) for w in want)]
+    todo = [i for i, j in enumerate(jobs) if not want or any(w in str(j) for w in want)]
     bad = 0
-    with Pool(2) as pool:
-        for rule, name, rep, s in pool.imap_unordered(run, jobs):
+    with Pool(processes) as pool:
+        for rule, name, rep, s in pool.imap_unordered(run, todo):
             if rule:
                 ok = any(r == rule for r, _ in rep.n)
                 print(f"{'caught' if ok else 'MISSED'}  rule {rule}, {s:.0f} s, {name}", flush=True)
@@ -638,3 +644,7 @@ if __name__ == "__main__":
                     print(f"        rule {r} broken {n} times: {rep.first[r, _]}", flush=True)
             bad += not ok
     sys.exit(bad > 0)
+
+
+if __name__ == "__main__":
+    main(PARTS + PLANTED, run)
